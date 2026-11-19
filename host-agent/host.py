@@ -871,7 +871,7 @@ async def connect_once():
             try:
                 chunk = bytes([5]) + os.urandom(65536)   # 0x05 = speed-test data
                 sent, t0 = 0, time.time()
-                while time.time() - t0 < 4.0:
+                while time.time() - t0 < 6.0:   # ~12 half-second samples
                     if sent - st_state["acked"] < 2_000_000:
                         await ws.send(chunk)
                         sent += 65536

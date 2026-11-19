@@ -346,7 +346,7 @@ const HUD_ITEMS = [
   ["lag",     "Input lag",  "Input lag"],
   ["buildup", "Buildup",    "Buildup (lag piling up)"],
   ["audio",   "Audio",      "Audio delay"],
-  ["pathmax", "PC→you max", "Max speed between PC and you"],
+  ["pathmax", "PC→you", "Speed between PC and you (avg / lowest / highest)"],
   ["hostup",  "PC upload",  "PC's upload speed"],
   ["mydown",  "Your down",  "Your download speed"],
 ];
@@ -665,17 +665,20 @@ $("btnSpeed").onclick = runSpeedTest;
 $("btnQuick").onclick = runQuickTest;
 
 // ---- Speed test -----------------------------------------------------------
-// 1) PC -> you: the host streams junk down the real connection for ~4s, paced
+// 1) PC -> you: the host streams junk down the real connection for ~6s, paced
 //    by our acks, and we time it: the true max between the two machines.
 // 2) PC upload: the host uploads to Cloudflare's speed-test server.
 // 3) Your download: we download from Cloudflare's speed-test server.
 // Blank until you press the button. The stream may stutter while it runs.
 const speed = { path: null, hostUp: null, myDown: null, pathRunning: false, hostUpRunning: false, myDownRunning: false };
 let stBytes = 0, stFirst = 0, stLast = 0, stFirstLen = 0;
+// Throughput is also sampled in 0.5 s windows -> lowest / highest / average.
+let stWinT = 0, stWinBytes = 0, stSamples = [];
 function runSpeedTest() {
   if (!ws || ws.readyState !== 1 || speed.pathRunning) return;
   Object.assign(speed, { path: null, hostUp: null, myDown: null, pathRunning: true, hostUpRunning: true, myDownRunning: false });
-  stBytes = 0; stFirst = 0; stLast = 0;
+  stBytes = 0; stFirst = 0; stLast = 0; stWinT = 0; stWinBytes = 0; stSamples = [];
+  speed.pathLow = speed.pathHigh = null;
   dbg("Speed test: measuring PC → you …");
   wsSend({ type: "speedtest" });
   pollStats();
@@ -694,15 +697,24 @@ async function runQuickTest() {
 }
 function onSpeedChunk(len) {
   const now = performance.now();
-  if (!stFirst) { stFirst = now; stFirstLen = len; }
+  if (!stFirst) { stFirst = now; stFirstLen = len; stWinT = now; }
+  else {
+    stWinBytes += len;
+    if (now - stWinT >= 500) {
+      stSamples.push(stWinBytes * 8 / ((now - stWinT) / 1000) / 1e6);
+      stWinT = now; stWinBytes = 0;
+    }
+  }
   stLast = now; stBytes += len;
   wsSend({ type: "st-ack", n: stBytes });
 }
 async function finishPathTest() {
   const secs = (stLast - stFirst) / 1000;
   speed.path = secs > 0.05 ? (stBytes - stFirstLen) * 8 / secs / 1e6 : false;
+  if (stSamples.length) { speed.pathLow = Math.min(...stSamples); speed.pathHigh = Math.max(...stSamples); }
   speed.pathRunning = false;
-  dbg("Speed test: PC → you max = " + fmtMbps(speed.path) + "; measuring your download …", "ok");
+  dbg("Speed test: PC → you avg " + fmtMbps(speed.path) + ", lowest " + fmtMbps(speed.pathLow) +
+      ", highest " + fmtMbps(speed.pathHigh) + " (" + stSamples.length + " samples); measuring your download …", "ok");
   speed.myDownRunning = true; pollStats();
   speed.myDown = await myDownloadMbps();
   speed.myDownRunning = false;
@@ -1090,6 +1102,8 @@ function renderHud(st) {
   if (!S.hud) return;
   const show = (running, v) => running ? "testing…" : fmtMbps(v);   // "–" until you run a test
   st.pathmax = show(speed.pathRunning, speed.path);
+  if (!speed.pathRunning && speed.path && speed.pathLow != null)
+    st.pathmax = `avg ${fmtMbps(speed.path)} · low ${fmtMbps(speed.pathLow)} · high ${fmtMbps(speed.pathHigh)}`;
   st.hostup  = show(speed.hostUpRunning, speed.hostUp);
   st.mydown  = show(speed.myDownRunning, speed.myDown);
   const rows = [];
