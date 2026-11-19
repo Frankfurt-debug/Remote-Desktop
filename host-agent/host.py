@@ -283,25 +283,45 @@ _thread_local = threading.local()
 _dxcam = None
 _dxcam_off = (0, 0)
 _dxcam_dead = False
+_dxcam_last = None          # newest frame; reused while the screen hasn't changed
+_dxcam_fails = 0
+_cap_lock = threading.Lock()
+
+# Frames are BGRA end to end: that is the GPU's native desktop format, and NVENC
+# takes BGRA directly (it converts to YUV on the GPU). The old path converted to
+# RGB and then to YUV on the CPU, ~8 ms per 1080p frame.
+#
+# The array _grab returns is shared and must be treated as READ-ONLY: callers
+# copy it (into the encoder's frame, or with .copy()) before drawing the cursor.
 
 
 def _grab_dxcam(monitor_index: int):
-    global _dxcam, _dxcam_off
+    global _dxcam, _dxcam_off, _dxcam_last
     if _dxcam is None:
         import dxcam
-        _dxcam = dxcam.create(output_idx=max(0, monitor_index - 1), output_color="RGB")
-        _dxcam.start(target_fps=60, video_mode=True)
+        # Direct grabs (no dxcam background thread): we get the newest desktop
+        # frame at the moment we encode instead of one up to a frame old.
+        _dxcam = dxcam.create(output_idx=max(0, monitor_index - 1), output_color="BGRA")
         try:
             with mss.mss() as s:                       # one-time: monitor offset for cursor
                 m = s.monitors[monitor_index]
                 _dxcam_off = (m["left"], m["top"])
         except Exception:
             _dxcam_off = (0, 0)
-        print("capture: dxcam (DXGI) — captures fullscreen games too")
-    frame = _dxcam.get_latest_frame()
-    if frame is None:
-        raise RuntimeError("dxcam returned no frame")
-    return frame.copy(), _dxcam_off[0], _dxcam_off[1]
+        print("capture: dxcam (DXGI, BGRA direct) — captures fullscreen games too")
+    frame = _dxcam.grab()                 # None = nothing changed since last grab
+    if frame is not None:
+        _dxcam_last = frame
+    elif _dxcam_last is None:
+        for _ in range(100):              # very first frame: wait for one (<= 1 s)
+            time.sleep(0.01)
+            frame = _dxcam.grab()
+            if frame is not None:
+                _dxcam_last = frame
+                break
+        else:
+            raise RuntimeError("dxcam returned no frame")
+    return _dxcam_last, _dxcam_off[0], _dxcam_off[1]
 
 
 def _grab_mss(monitor_index: int):
@@ -319,19 +339,46 @@ def _grab_mss(monitor_index: int):
         sct = _thread_local.sct
         mon = sct.monitors[monitor_index]
         shot = sct.grab(mon)
-    arr = np.frombuffer(shot.rgb, dtype=np.uint8).reshape(shot.height, shot.width, 3).copy()
+    # shot.raw is already BGRA - no colour conversion.
+    arr = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
     return arr, mon["left"], mon["top"]
 
 
 def _grab(monitor_index: int):
-    global _dxcam_dead
-    if CAPTURE != "mss" and not _dxcam_dead:
-        try:
-            return _grab_dxcam(monitor_index)
-        except Exception as e:
-            print(f"dxcam capture failed ({e}); falling back to mss")
-            _dxcam_dead = True
-    return _grab_mss(monitor_index)
+    """Return (bgra_array, mon_left, mon_top). The array is read-only/shared."""
+    global _dxcam_dead, _dxcam, _dxcam_fails
+    with _cap_lock:
+        if CAPTURE != "mss" and not _dxcam_dead:
+            try:
+                arr = _grab_dxcam(monitor_index)
+                _dxcam_fails = 0
+                return arr
+            except Exception as e:
+                # e.g. access lost after a resolution / fullscreen switch:
+                # rebuild the duplicator a few times before giving up on it.
+                _dxcam_fails += 1
+                try:
+                    _dxcam.release()
+                except Exception:
+                    pass
+                _dxcam = None
+                if _dxcam_fails >= 3:
+                    print(f"dxcam capture failed ({e}); falling back to mss")
+                    _dxcam_dead = True
+                else:
+                    print(f"dxcam capture error ({e}); re-creating capture")
+        return _grab_mss(monitor_index)
+
+
+def bgra_frame(arr):
+    """Copy a BGRA array straight into a new VideoFrame (one memcpy, ~1.8 ms
+    at 1080p vs ~4.5 ms for from_ndarray). Returns (frame, writable_view)."""
+    h, w = arr.shape[0], arr.shape[1]
+    f = VideoFrame(w, h, "bgra")
+    pl = f.planes[0]
+    view = np.frombuffer(pl, np.uint8).reshape(h, pl.line_size)[:, :w * 4].reshape(h, w, 4)
+    np.copyto(view, arr[:, :, :4])
+    return f, view
 
 
 class ScreenTrack(VideoStreamTrack):
@@ -367,17 +414,15 @@ class ScreenTrack(VideoStreamTrack):
 
         # Pace frames to the target FPS.
         if self._start is None:
-            self._start = time.time()
+            self._start = time.perf_counter()
             self._timestamp = 0
         else:
             self._timestamp += int(VIDEO_CLOCK_RATE / fps)
-            target = self._start + self._timestamp / VIDEO_CLOCK_RATE
-            delay = target - time.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
+        target = self._start + self._timestamp / VIDEO_CLOCK_RATE
 
         try:
-            arr, mon_left, mon_top = await loop.run_in_executor(self._executor, _grab, self._monitor)
+            arr, mon_left, mon_top = await loop.run_in_executor(self._executor, grab_at, target, self._monitor)
+            arr = arr.copy()
             if self.show_cursor:
                 draw_cursor(arr, mon_left, mon_top)
             self._last_arr = arr
@@ -387,9 +432,9 @@ class ScreenTrack(VideoStreamTrack):
             print("capture error (reusing last frame):", e)
             arr = self._last_arr
             if arr is None:
-                arr = np.zeros((SCREEN_H, SCREEN_W, 3), dtype=np.uint8)
+                arr = np.zeros((SCREEN_H, SCREEN_W, 4), dtype=np.uint8)
 
-        frame = VideoFrame.from_ndarray(arr, format="rgb24")
+        frame = VideoFrame.from_ndarray(arr, format="bgra")
         if self.scale < 0.999:
             h, w, _ = arr.shape
             nw = max(2, int(w * self.scale)) & ~1   # even dims for YUV420
@@ -560,13 +605,23 @@ def host_upload_mbps():
 
 # Max unacknowledged video frames in flight (~100ms at 60fps).
 ACK_WINDOW = int(os.environ.get("ACK_WINDOW", "6"))
+# Upper limit for the H.264 bitrate (bits/s). Raise it on fast connections for
+# sharper fast motion, lower it on slow ones.
+MAX_BITRATE = int(float(os.environ.get("MAX_BITRATE_MBPS", "12")) * 1_000_000)
+# NVENC constant-quality level: lower = sharper but more data (18-30).
+NVENC_CQ = int(os.environ.get("NVENC_CQ", "23"))
+
+# All video work (capture -> cursor -> encode) runs on this one thread, so the
+# asyncio loop stays free to handle mouse/keyboard input the instant it arrives,
+# and the encoder is only ever touched from a single thread.
+_video_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video")
 
 
 def make_nvenc(w: int, h: int, fps: int, bitrate: int):
     """Create a low-latency H.264 NVENC encoder for the given size/fps/bitrate."""
     enc = av.codec.CodecContext.create("h264_nvenc", "w")
     enc.width, enc.height = w, h
-    enc.pix_fmt = "yuv420p"
+    enc.pix_fmt = "bgra"            # GPU does BGRA -> YUV; no CPU conversion
     enc.framerate = fractions.Fraction(fps, 1)
     enc.time_base = fractions.Fraction(1, fps)
     enc.bit_rate = bitrate
@@ -574,8 +629,71 @@ def make_nvenc(w: int, h: int, fps: int, bitrate: int):
     # big and cause recurring latency spikes. Use a huge GOP (only 1 keyframe at
     # start) and request more on-demand if the decoder ever needs to resync.
     enc.gop_size = 100000
-    enc.options = {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr"}
+    # Constant-quality VBR capped at `bitrate`: a still screen costs ~0.04 Mbps
+    # instead of the full bitrate (CBR pads with filler - the old setup sent a
+    # constant 12 Mbps even when nothing moved, clogging slow networks).
+    # Small VBV buffer (~2 frames): no single huge frame can stall the pipe.
+    # no-scenecut: never insert surprise keyframes (they're 20-50x bigger).
+    enc.options = {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0",
+                   "rc": "vbr", "cq": str(NVENC_CQ), "maxrate": str(bitrate),
+                   "bufsize": str(int(bitrate / fps * 2)), "no-scenecut": "1"}
     return enc
+
+
+def sleep_until(deadline: float) -> None:
+    """Precise wait for worker threads. (On Windows, an asyncio.sleep right after
+    a thread hand-off snaps to the 15.6 ms system tick - frames went out at
+    uneven 16/31 ms gaps. time.sleep uses a high-resolution timer instead.)"""
+    d = deadline - time.perf_counter()
+    if d > 0:
+        time.sleep(d)
+
+
+def grab_at(deadline: float, monitor_index: int):
+    sleep_until(deadline)
+    return _grab(monitor_index)
+
+
+def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float = 0.0):
+    """Wait for the frame's deadline, then capture + encode one frame (capturing
+    at the last moment = freshest picture). Runs on _video_thread only.
+    Returns (codec_info_or_None, [tagged packet bytes])."""
+    sleep_until(deadline)
+    arr, ml, mt = _grab(MONITOR)
+    cap_h, cap_w = arr.shape[0], arr.shape[1]
+    # Size the encoder from the ACTUAL captured frame (handles DPI scaling and
+    # games that switch resolution - the client canvas then matches).
+    w = max(2, int(cap_w * scale)) & ~1
+    h = max(2, int(cap_h * scale)) & ~1
+    if (w, h, fps) != vs["cur"]:
+        if vs["enc"] is not None:
+            try:
+                for _p in vs["enc"].encode(None):
+                    pass
+            except Exception:
+                pass
+        # ~0.1 bit/pixel/frame is a reasonable H.264 target.
+        bitrate = max(800_000, min(MAX_BITRATE, int(w * h * fps * 0.1)))
+        vs["enc"] = make_nvenc(w, h, fps, bitrate)
+        vs["cur"] = (w, h, fps)
+        vs["need_info"] = True
+        print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
+    frame, view = bgra_frame(arr)
+    if cursor:
+        draw_cursor(view, ml, mt)
+    if (w, h) != (cap_w, cap_h):
+        frame = frame.reformat(width=w, height=h)
+    frame.pts = vs["pts"]
+    frame.time_base = fractions.Fraction(1, fps)
+    vs["pts"] += 1
+    info, out = None, []
+    for pkt in vs["enc"].encode(frame):
+        data = bytes(pkt)
+        if vs["need_info"] and pkt.is_keyframe:
+            info = {"type": "codec-info", "w": w, "h": h, "codec": h264_codec_string(data)}
+            vs["need_info"] = False
+        out.append((b"\x01" if pkt.is_keyframe else b"\x00") + data)
+    return info, out
 
 
 async def wait_ice_gathering_complete(pc: RTCPeerConnection) -> None:
@@ -694,73 +812,49 @@ async def connect_once():
             # flag + the H.264 access unit. A "codec-info" JSON precedes the video.
             loop = asyncio.get_event_loop()
             print("NVENC H.264 stream: started")
-            enc = None
-            cur = (0, 0, 0)         # (w, h, fps) the encoder was built for
-            need_codec_info = False
-            pts = 0
+            vs = {"enc": None, "cur": None, "pts": 0, "need_info": False}
             frames = 0
             stream_state["acked"] = 0
-            wait_since = None
+            ack_evt = stream_state["ack_evt"] = asyncio.Event()
+            next_t = time.perf_counter()
             while stream_state["run"]:
                 # Flow control: if the viewer acks frames, keep at most ACK_WINDOW
-                # unacknowledged frames in flight. Instead of piling frames into
-                # network buffers (latency creeping up), we simply don't encode the
-                # next one until the pipe drains - latency stays bounded and fps
-                # adapts to the real bandwidth. (Skipping capture keeps H.264 intact.)
+                # unacknowledged frames in flight, so latency can't pile up in
+                # network buffers; fps follows the real bandwidth. We wake the
+                # instant an ack arrives (event, not polling). After 1 s without
+                # acks we send anyway, in case acks were lost.
                 if stream_state.get("ack") and frames - stream_state["acked"] >= ACK_WINDOW:
-                    wait_since = wait_since or time.time()
-                    if time.time() - wait_since < 1.0:
-                        await asyncio.sleep(0.003)
+                    ack_evt.clear()
+                    try:
+                        await asyncio.wait_for(ack_evt.wait(), 1.0)
                         continue
-                wait_since = None
-                t0 = time.time()
+                    except asyncio.TimeoutError:
+                        pass
+                fps = max(1, min(60, int(stream_state["fps"])))
+                interval = 1.0 / fps
+                if stream_state.get("force_key"):
+                    vs["cur"] = None            # rebuild encoder -> emits a keyframe
+                    stream_state["force_key"] = False
+                # Deadline pacing: frames go out on an even 1/fps grid (timing
+                # jitter doesn't accumulate). If we fell behind (slow frame or
+                # waiting on acks) restart the grid instead of bursting.
+                next_t += interval
+                now = time.perf_counter()
+                if next_t < now - interval:
+                    next_t = now
                 try:
-                    arr, ml, mt = await loop.run_in_executor(None, _grab, MONITOR)
-                    if stream_state["cursor"]:
-                        draw_cursor(arr, ml, mt)
-                    # Size the encoder from the ACTUAL captured frame (handles DPI
-                    # scaling and games that switch resolution — the client canvas
-                    # then matches and fills correctly).
-                    cap_h, cap_w = arr.shape[0], arr.shape[1]
-                    fps = max(1, min(60, int(stream_state["fps"])))
-                    scale = float(stream_state["scale"])
-                    w = max(2, int(cap_w * scale)) & ~1
-                    h = max(2, int(cap_h * scale)) & ~1
-                    if stream_state.get("force_key"):
-                        cur = (0, 0, 0)         # rebuild encoder -> emits a keyframe
-                        stream_state["force_key"] = False
-                    if (w, h, fps) != cur:
-                        if enc is not None:
-                            for _p in enc.encode(None):
-                                pass
-                        # ~0.1 bit/pixel/frame is a reasonable H.264 target.
-                        bitrate = max(800_000, min(12_000_000, int(w * h * fps * 0.1)))
-                        enc = make_nvenc(w, h, fps, bitrate)
-                        cur = (w, h, fps)
-                        need_codec_info = True
-                        print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps")
-
-                    frame = VideoFrame.from_ndarray(arr, format="rgb24")
-                    frame = frame.reformat(width=w, height=h, format="yuv420p")
-                    frame.pts = pts
-                    frame.time_base = fractions.Fraction(1, fps)
-                    pts += 1
-                    for pkt in enc.encode(frame):
-                        data = bytes(pkt)
-                        if need_codec_info and pkt.is_keyframe:
-                            cs = h264_codec_string(data)
-                            await ws.send(json.dumps({"type": "codec-info", "w": w, "h": h, "codec": cs}))
-                            need_codec_info = False
-                        await ws.send((b"\x01" if pkt.is_keyframe else b"\x00") + data)
+                    info, pkts = await loop.run_in_executor(
+                        _video_thread, nvenc_step, vs, fps,
+                        float(stream_state["scale"]), bool(stream_state["cursor"]), next_t)
+                    if info:
+                        await ws.send(json.dumps(info))
+                    for p in pkts:
+                        await ws.send(p)
                         frames += 1
                 except Exception as e:
                     print("nvenc error:", e)
                     await asyncio.sleep(0.3)
-                    cur = (0, 0, 0)   # rebuild encoder after an error
-                interval = 1.0 / max(1, int(stream_state["fps"]))
-                dt = time.time() - t0
-                if dt < interval:
-                    await asyncio.sleep(interval - dt)
+                    vs["cur"] = None            # rebuild encoder after an error
             print(f"NVENC H.264 stream: stopped ({frames} packets)")
 
         # Speed test: send junk (tagged 0x05) down the same path the video uses for
@@ -798,13 +892,19 @@ async def connect_once():
             last = None
             print("WS video stream: started")
             frames = 0
+            next_t = time.perf_counter()
             while stream_state["run"]:
-                t0 = time.time()
+                interval = 1.0 / max(1, int(stream_state["fps"]))
+                next_t += interval
+                if next_t < time.perf_counter() - interval:
+                    next_t = time.perf_counter()
                 try:
-                    arr, ml, mt = await loop.run_in_executor(None, _grab, MONITOR)
+                    arr, ml, mt = await loop.run_in_executor(_video_thread, grab_at, next_t, MONITOR)
+                    arr = np.ascontiguousarray(arr).copy()
                     if stream_state["cursor"]:
                         draw_cursor(arr, ml, mt)
-                    img = Image.fromarray(arr)
+                    img = Image.frombuffer("RGB", (arr.shape[1], arr.shape[0]),
+                                           arr, "raw", "BGRX", 0, 1)
                     scale = float(stream_state["scale"])
                     if scale < 0.999:
                         img = img.resize((max(2, int(img.width * scale)),
@@ -819,10 +919,6 @@ async def connect_once():
                 except Exception as e:
                     print("stream error:", e)
                     await asyncio.sleep(0.3)
-                interval = 1.0 / max(1, int(stream_state["fps"]))
-                dt = time.time() - t0
-                if dt < interval:
-                    await asyncio.sleep(interval - dt)
             print(f"WS video stream: stopped ({frames} frames sent)")
 
         async def new_peer_connection():
@@ -997,6 +1093,8 @@ async def connect_once():
 
             elif mtype == "ack":
                 stream_state["acked"] = int(msg.get("n", 0))
+                if stream_state.get("ack_evt"):
+                    stream_state["ack_evt"].set()
 
             elif mtype == "request-keyframe":
                 stream_state["force_key"] = True    # decoder needs to resync
@@ -1204,7 +1302,26 @@ async def amain():
     await asyncio.gather(*tasks)
 
 
+def tune_process() -> None:
+    """Windows defaults to a ~15.6 ms timer tick, so asyncio.sleep(3 ms) really
+    sleeps ~15 ms - that alone capped us around 30-40 fps with uneven frame
+    spacing. 1 ms timer resolution makes pacing precise. Also run above normal
+    priority so a busy game can't starve capture/encode/input."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception as e:
+        print("timeBeginPeriod failed:", e)
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x8000)   # ABOVE_NORMAL
+    except Exception as e:
+        print("SetPriorityClass failed:", e)
+
+
 def main():
+    tune_process()
     try:
         asyncio.run(amain())
     except KeyboardInterrupt:

@@ -295,7 +295,9 @@ const BAKED_URL = "wss://remote-desktop-signaling.onrender.com";   // <-- your R
 const qs = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), overlay = $("overlay"), hud = $("hud"), statusEl = $("status"), debugEl = $("debug");
-const ctx = canvas.getContext("2d");
+// desynchronized: frames go to the screen without waiting for the page's
+// compositor (one less frame of display latency); alpha:false = faster blits.
+const ctx = canvas.getContext("2d", { desynchronized: true, alpha: false });
 // "gpu" (H.264/WebCodecs) and "wsvideo" (JPEG) both stream over the WebSocket
 // and render to the canvas. WebRTC uses the <video> element.
 const isWs = () => S.mode === "wsvideo" || S.mode === "gpu";
@@ -1230,15 +1232,23 @@ document.addEventListener("mousemove", (e) => {
     }
   }
 });
+// Mouse moves are batched and sent every 8 ms (125 Hz) - smoother camera turns
+// than once per display frame, still far fewer messages than raw events.
+// Sub-pixel leftovers carry over, so slow movements / low sensitivity aren't lost.
 function flushMouse() {
   if (connected && !settingsOpen) {
     if (locked()) {
-      if (accDx || accDy) { sendInput({ type: "mousemoverel", dx: Math.round(accDx * S.sens), dy: Math.round(accDy * S.sens) }); accDx = accDy = 0; }
+      if (accDx || accDy) {
+        const dx = Math.trunc(accDx * S.sens), dy = Math.trunc(accDy * S.sens);
+        if (dx || dy) {
+          sendInput({ type: "mousemoverel", dx, dy });
+          accDx -= dx / S.sens; accDy -= dy / S.sens;
+        }
+      }
     } else if (pendingAbs) { sendInput({ type: "mousemove", x: pendingAbs.x, y: pendingAbs.y }); pendingAbs = null; }
   }
-  requestAnimationFrame(flushMouse);
 }
-requestAnimationFrame(flushMouse);
+setInterval(flushMouse, 8);
 
 document.addEventListener("mousedown", (e) => { if (connected && !settingsOpen) sendInput({ type: "mousedown", button: e.button }); });
 document.addEventListener("mouseup",   (e) => { if (connected && !settingsOpen) sendInput({ type: "mouseup", button: e.button }); });
