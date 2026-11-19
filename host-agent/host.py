@@ -640,6 +640,13 @@ def make_nvenc(w: int, h: int, fps: int, bitrate: int):
     return enc
 
 
+def _cap_bits(mbps) -> int:
+    """Viewer's max-bitrate setting (Mbps, 0 = no cap) -> bits/s; env default."""
+    if mbps is None:
+        return MAX_BITRATE
+    return max(0, int(float(mbps) * 1_000_000))
+
+
 def sleep_until(deadline: float) -> None:
     """Precise wait for worker threads. (On Windows, an asyncio.sleep right after
     a thread hand-off snaps to the 15.6 ms system tick - frames went out at
@@ -654,7 +661,8 @@ def grab_at(deadline: float, monitor_index: int):
     return _grab(monitor_index)
 
 
-def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float = 0.0):
+def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float = 0.0,
+               cap: int = MAX_BITRATE):
     """Wait for the frame's deadline, then capture + encode one frame (capturing
     at the last moment = freshest picture). Runs on _video_thread only.
     Returns (codec_info_or_None, [tagged packet bytes])."""
@@ -665,7 +673,7 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
     # games that switch resolution - the client canvas then matches).
     w = max(2, int(cap_w * scale)) & ~1
     h = max(2, int(cap_h * scale)) & ~1
-    if (w, h, fps) != vs["cur"]:
+    if (w, h, fps, cap) != vs["cur"]:
         if vs["enc"] is not None:
             try:
                 for _p in vs["enc"].encode(None):
@@ -673,9 +681,10 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
             except Exception:
                 pass
         # ~0.1 bit/pixel/frame is a reasonable H.264 target.
-        bitrate = max(800_000, min(MAX_BITRATE, int(w * h * fps * 0.1)))
+        # cap == 0 means "no cap": quality decides alone (bursts can be huge).
+        bitrate = 300_000_000 if cap <= 0 else max(800_000, cap)
         vs["enc"] = make_nvenc(w, h, fps, bitrate)
-        vs["cur"] = (w, h, fps)
+        vs["cur"] = (w, h, fps, cap)
         vs["need_info"] = True
         print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
     frame, view = bgra_frame(arr)
@@ -845,7 +854,8 @@ async def connect_once():
                 try:
                     info, pkts = await loop.run_in_executor(
                         _video_thread, nvenc_step, vs, fps,
-                        float(stream_state["scale"]), bool(stream_state["cursor"]), next_t)
+                        float(stream_state["scale"]), bool(stream_state["cursor"]), next_t,
+                        _cap_bits(stream_state.get("maxbr")))
                     if info:
                         await ws.send(json.dumps(info))
                     for p in pkts:
@@ -1034,7 +1044,7 @@ async def connect_once():
                 if pc:
                     await pc.close()
                     pc = None
-                for k in ("fps", "scale", "quality", "cursor", "codec", "ack"):
+                for k in ("fps", "scale", "quality", "cursor", "codec", "ack", "maxbr"):
                     if k in msg:
                         stream_state[k] = msg[k]
                 if "gameinput" in msg:
@@ -1105,7 +1115,7 @@ async def connect_once():
                 handle_input(msg)
 
             elif mtype == "config":
-                for k in ("fps", "scale", "quality", "cursor"):
+                for k in ("fps", "scale", "quality", "cursor", "maxbr"):
                     if k in msg:
                         stream_state[k] = msg[k]
                 if "gameinput" in msg:
