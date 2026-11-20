@@ -1227,9 +1227,12 @@ async def tunnel_supervisor():
                 line = await loop.run_in_executor(None, proc.stdout.readline)
                 if not line:
                     return None
-                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-                if m:
-                    return m.group(0).replace("https://", "wss://")
+                # Real tunnel names are random words (a-b-c-d). When offline,
+                # cloudflared's ERROR lines mention https://api.trycloudflare.com
+                # - that is its sign-up API, not a tunnel, so ignore it.
+                for m in re.finditer(r"https://([a-z0-9-]+)\.trycloudflare\.com", line):
+                    if m.group(1) != "api" and "-" in m.group(1):
+                        return m.group(0).replace("https://", "wss://")
 
         try:
             url = await asyncio.wait_for(read_url(), timeout=90)
