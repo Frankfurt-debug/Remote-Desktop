@@ -637,7 +637,31 @@ def make_nvenc(w: int, h: int, fps: int, bitrate: int):
     enc.options = {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0",
                    "rc": "vbr", "cq": str(NVENC_CQ), "maxrate": str(bitrate),
                    "bufsize": str(int(bitrate / fps * 2)), "no-scenecut": "1"}
+    enc.open()      # open now so a failure shows up here, not mid-encode
     return enc
+
+
+def make_x264(w: int, h: int, fps: int, bitrate: int):
+    """CPU H.264 fallback (libx264) for when NVENC can't start - e.g. a game or
+    heavy modpack has filled the GPU's memory, or another app holds all NVENC
+    sessions. Same H.264 output, so the viewer doesn't notice. ~10 ms/frame at
+    1080p; takes yuv420p (converted on the CPU)."""
+    enc = av.codec.CodecContext.create("libx264", "w")
+    enc.width, enc.height = w, h
+    enc.pix_fmt = "yuv420p"
+    enc.framerate = fractions.Fraction(fps, 1)
+    enc.time_base = fractions.Fraction(1, fps)
+    enc.bit_rate = bitrate
+    enc.gop_size = 100000
+    enc.options = {"preset": "ultrafast", "tune": "zerolatency", "crf": "26",
+                   "maxrate": str(bitrate), "bufsize": str(int(bitrate / fps * 2)),
+                   "sc_threshold": "0", "threads": "8"}
+    enc.open()
+    return enc
+
+
+# While on the CPU fallback, try the GPU encoder again this often (seconds).
+NVENC_RETRY_S = 15
 
 
 def _cap_bits(mbps) -> int:
@@ -673,6 +697,8 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
     # games that switch resolution - the client canvas then matches).
     w = max(2, int(cap_w * scale)) & ~1
     h = max(2, int(cap_h * scale)) & ~1
+    if vs.get("sw") and time.time() >= vs.get("sw_retry", 0):
+        vs["cur"] = None                     # time to try NVENC again
     if (w, h, fps, cap) != vs["cur"]:
         if vs["enc"] is not None:
             try:
@@ -683,14 +709,31 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
         # ~0.1 bit/pixel/frame is a reasonable H.264 target.
         # cap == 0 means "no cap": quality decides alone (bursts can be huge).
         bitrate = 300_000_000 if cap <= 0 else max(800_000, cap)
-        vs["enc"] = make_nvenc(w, h, fps, bitrate)
+        vs["enc"] = None
+        try:
+            vs["enc"] = make_nvenc(w, h, fps, bitrate)
+            if vs.get("sw"):
+                print("NVENC is available again - back on the GPU encoder")
+            vs["sw"] = False
+            print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
+        except Exception as e:
+            if not vs.get("sw"):
+                print(f"NVENC unavailable ({e}) - the GPU is probably out of "
+                      f"memory or encoder sessions (big game/modpack, OBS, "
+                      f"ShadowPlay). Using CPU encoding; retrying GPU every {NVENC_RETRY_S}s.")
+            sw_rate = min(bitrate, 20_000_000)
+            vs["enc"] = make_x264(w, h, fps, sw_rate)
+            vs["sw"] = True
+            vs["sw_retry"] = time.time() + NVENC_RETRY_S
+            print(f"x264 (CPU): {w}x{h}@{fps} {sw_rate // 1000}kbps")
         vs["cur"] = (w, h, fps, cap)
         vs["need_info"] = True
-        print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
     frame, view = bgra_frame(arr)
     if cursor:
         draw_cursor(view, ml, mt)
-    if (w, h) != (cap_w, cap_h):
+    if vs.get("sw"):
+        frame = frame.reformat(width=w, height=h, format="yuv420p")
+    elif (w, h) != (cap_w, cap_h):
         frame = frame.reformat(width=w, height=h)
     frame.pts = vs["pts"]
     frame.time_base = fractions.Fraction(1, fps)
