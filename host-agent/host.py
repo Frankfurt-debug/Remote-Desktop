@@ -662,6 +662,31 @@ def make_x264(w: int, h: int, fps: int, bitrate: int):
 
 # While on the CPU fallback, try the GPU encoder again this often (seconds).
 NVENC_RETRY_S = 15
+_nvenc_selfcheck_done = False
+
+
+def nvenc_stuck_in_this_process() -> bool:
+    """NVENC can break inside a long-running process (e.g. after a game filled
+    the GPU's memory) and never recover, even though the GPU is fine again.
+    Check by opening NVENC in a brand-new Python process: if THAT works while
+    ours keeps failing, this process is the problem."""
+    import subprocess, sys
+    code = ("import av,fractions;e=av.codec.CodecContext.create('h264_nvenc','w');"
+            "e.width,e.height,e.pix_fmt=1280,720,'bgra';e.time_base=fractions.Fraction(1,30);"
+            "e.framerate=fractions.Fraction(30,1);e.open()")
+    try:
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def restart_host() -> None:
+    """Relaunch everything via restart.bat (new tunnel, republished room code)."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    subprocess.Popen(["cmd", "/c", "start", "", "restart.bat"], cwd=here,
+                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
 
 def _cap_bits(mbps) -> int:
@@ -715,8 +740,17 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
             if vs.get("sw"):
                 print("NVENC is available again - back on the GPU encoder")
             vs["sw"] = False
+            vs["nv_fails"] = 0
             print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
         except Exception as e:
+            global _nvenc_selfcheck_done
+            vs["nv_fails"] = vs.get("nv_fails", 0) + 1
+            if vs["nv_fails"] >= 3 and not _nvenc_selfcheck_done:
+                _nvenc_selfcheck_done = True
+                if nvenc_stuck_in_this_process():
+                    print("NVENC works in a fresh process but not in this one - "
+                          "restarting the host to recover GPU encoding ...")
+                    restart_host()
             if not vs.get("sw"):
                 print(f"NVENC unavailable ({e}) - the GPU is probably out of "
                       f"memory or encoder sessions (big game/modpack, OBS, "
