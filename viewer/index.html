@@ -195,10 +195,20 @@
         <!-- ===================== VIDEO ===================== -->
         <div class="page" data-page="video">
           <div class="card">
+            <h3>Auto-tuning <small style="font-weight:400;opacity:.7">(GPU mode)</small></h3>
+            <select id="profile" data-seg>
+              <option value="balanced" data-short="Auto" data-desc="Adjusts bitrate, frame rate and resolution to your connection, balancing sharpness and smoothness.">Auto</option>
+              <option value="performance" data-short="Performance" data-desc="Holds 60 fps. Gives up sharpness, then resolution, when the connection is slow. Best for fast games.">Performance</option>
+              <option value="quality" data-short="Quality" data-desc="Always 100% resolution at the sharpest setting. Gives up frame rate (down to 24) only when the connection can't keep up.">Quality</option>
+              <option value="manual" data-short="Manual" data-desc="Nothing automatic: the frame rate, resolution and max bitrate below are used as-is.">Manual</option>
+            </select>
+            <div class="desc" id="profileDesc"></div>
+          </div>
+          <div class="card">
             <h3>Picture</h3>
-            <div class="row"><div class="lbl">Frame rate</div>
+            <div class="row"><div class="lbl">Frame rate<small id="fpsHint"></small></div>
               <div class="ctl"><input type="range" id="fps" min="10" max="60" step="5"><span class="val" id="fpsV"></span></div></div>
-            <div class="row"><div class="lbl">Resolution<small>Lower = smoother on slow connections</small></div>
+            <div class="row" id="scaleRow"><div class="lbl">Resolution<small>Lower = smoother on slow connections</small></div>
               <select id="scale" data-seg>
                 <option value="1" data-short="100%">100% (sharpest)</option>
                 <option value="0.75" data-short="75%">75%</option>
@@ -213,9 +223,9 @@
           </div>
           <div class="card">
             <h3>Smoothness</h3>
-            <div class="row"><div class="lbl">Max bitrate<small>Caps data used during fast motion. Set to ~70% of the speed test's "low". Far right = no cap</small></div>
+            <div class="row"><div class="lbl">Max bitrate<small id="maxbrHint">Caps data used during fast motion. Far right = no cap</small></div>
               <div class="ctl"><input type="range" id="maxbr" min="2" max="61" step="1"><span class="val" id="maxbrV"></span></div></div>
-            <div class="row"><div class="lbl">Auto-adjust quality<small>Lowers frame rate, then resolution, when lag starts to build</small></div><input type="checkbox" class="sw" id="adaptive"></div>
+            <div class="row" id="adaptiveRow"><div class="lbl">Auto-adjust quality<small>Lowers frame rate, then resolution, when lag starts to build</small></div><input type="checkbox" class="sw" id="adaptive"></div>
           </div>
         </div>
 
@@ -326,12 +336,16 @@ const sameOrigin = location.host
   : BAKED_URL;
 const DEFAULTS = {
   server: location.host ? sameOrigin : "", room: "default",
-  fps: 30, scale: 1, fit: "contain",
+  fps: 60, scale: 1, fit: "contain",
   lock: true, sens: 1, smooth: true, cursor: true, hud: true, toolbar: true, log: true, relay: false,
-  mode: "gpu", quality: 55, maxbr: 12, gameinput: false, adaptive: true, audio: false, mic: false, lan: false, cursorhide: false, hudItems: {},
+  mode: "gpu", quality: 55, maxbr: 0, profile: "balanced", lastEst: 0, lastEstT: 0, gameinput: false, adaptive: true, audio: false, mic: false, lan: false, cursorhide: false, hudItems: {},
   autofs: true, keepLog: false, hudSize: 12, hudOpacity: 1, tbSize: 13, tbOpacity: 1, tbItems: {}, layout: {},
 };
-let S = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem("rd-settings") || "{}"));
+const _saved = JSON.parse(localStorage.getItem("rd-settings") || "{}");
+// One-time upgrade to auto-tuning: the frame-rate slider is now the most it
+// will use, so lift older saved values to 60 (it only goes lower if needed).
+if (Object.keys(_saved).length && !("profile" in _saved)) { _saved.fps = 60; _saved.scale = 1; }
+let S = Object.assign({}, DEFAULTS, _saved);
 // URL overrides
 if (qs.get("server")) S.server = qs.get("server");
 if (qs.get("room")) S.room = qs.get("room");
@@ -340,6 +354,7 @@ if (qs.get("sens")) S.sens = parseFloat(qs.get("sens"));
 // Each one can be switched on/off under Settings -> Overlay.
 const HUD_ITEMS = [
   ["mode",    "Mode",       "Mode"],
+  ["tune",    "Tuning",     "Auto-tuning (profile, resolution, fps, bitrate)"],
   ["fps",     "FPS",        "Frame rate"],
   ["ping",    "Ping",       "Ping"],
   ["res",     "Res",        "Resolution"],
@@ -381,6 +396,15 @@ function refreshSegs() {
   });
   const o = $("mode").selectedOptions[0];
   $("modeDesc").textContent = o ? o.dataset.desc || "" : "";
+  const po = $("profile").selectedOptions[0];
+  $("profileDesc").textContent = po ? po.dataset.desc || "" : "";
+  const auto = $("profile").value !== "manual" && $("mode").value === "gpu";
+  $("scaleRow").style.display = auto ? "none" : "";
+  $("adaptiveRow").style.display = auto ? "none" : "";
+  $("fpsHint").textContent = auto ? "The most it will use" : "";
+  $("maxbrHint").textContent = auto
+    ? "The most it will use - auto-tuning stays below this. Far right = no limit"
+    : "Caps data used during fast motion. Set to ~70% of the speed test's \"low\". Far right = no cap";
 }
 
 // Tabs.
@@ -496,7 +520,7 @@ function formToS() {
   S.cursor = $("cursor").checked; S.hud = $("hudOn").checked; S.toolbar = $("toolbarOn").checked; S.keepLog = $("keepLog").checked;
   S.autofs = $("autofs").checked;
   S.hudSize = +$("hudSize").value; S.hudOpacity = +$("hudOpacity").value; S.tbSize = +$("tbSize").value; S.tbOpacity = +$("tbOpacity").value;
-  S.mode = $("mode").value;
+  S.mode = $("mode").value; S.profile = $("profile").value;
   S.gameinput = $("gameinput").checked; S.adaptive = $("adaptive").checked; S.audio = $("audio").checked; S.mic = $("mic").checked;
   S.lan = $("lanOn").checked; S.cursorhide = $("cursorhide").checked;
   S.hudItems = {}; for (const [k] of HUD_ITEMS) S.hudItems[k] = $("hud_" + k).checked;
@@ -505,7 +529,7 @@ function formToS() {
 function sToForm() {
   $("server").value = S.server;
   $("fps").value = S.fps; $("fpsV").textContent = S.fps + " fps";
-  $("scale").value = String(S.scale); $("fit").value = S.fit;
+  $("scale").value = String(S.scale); $("fit").value = S.fit; $("profile").value = S.profile;
   $("lock").checked = S.lock; $("sens").value = S.sens; $("sensV").textContent = S.sens.toFixed(1) + "×";
   $("maxbr").value = S.maxbr || 61; $("maxbrV").textContent = fmtCap(S.maxbr || 61);
   $("smooth").checked = S.smooth; $("cursor").checked = S.cursor; $("hudOn").checked = S.hud; $("toolbarOn").checked = S.toolbar; $("keepLog").checked = S.keepLog;
@@ -558,7 +582,7 @@ function sendInput(o) {
   else if (inputChannel && inputChannel.readyState === "open") inputChannel.send(JSON.stringify(o));
 }
 function sendConfig() {
-  const cfg = { type: "config", fps: curFps, scale: curScale, cursor: S.cursor, quality: S.quality, maxbr: S.maxbr, gameinput: S.gameinput, cursorhide: S.cursorhide };
+  const cfg = { type: "config", fps: curFps, scale: curScale, cursor: S.cursor, quality: S.quality, maxbr: S.maxbr, profile: S.profile, gameinput: S.gameinput, cursorhide: S.cursorhide };
   if (isWs()) wsSend(cfg);
   else if (inputChannel && inputChannel.readyState === "open") inputChannel.send(JSON.stringify(cfg));
 }
@@ -717,6 +741,8 @@ async function finishPathTest() {
   const secs = (stLast - stFirst) / 1000;
   speed.path = secs > 0.05 ? (stBytes - stFirstLen) * 8 / secs / 1e6 : false;
   if (stSamples.length) { speed.pathLow = Math.min(...stSamples); speed.pathHigh = Math.max(...stSamples); }
+  // Tell the auto-tuner what the connection can really do.
+  if (speed.path) wsSend({ type: "config", bwhint: +Math.min(speed.path * 0.8, speed.pathLow || speed.path).toFixed(2) });
   speed.pathRunning = false;
   dbg("Speed test: PC → you avg " + fmtMbps(speed.path) + ", lowest " + fmtMbps(speed.pathLow) +
       ", highest " + fmtMbps(speed.pathHigh) + " (" + stSamples.length + " samples); measuring your download …", "ok");
@@ -916,6 +942,7 @@ async function connect() {
       const a = new Uint8Array(ev.data);
       rxBytes += a.length;                      // for the live data-rate readout
       if (a[0] === 5) { onSpeedChunk(a.length); return; }   // speed-test data
+      if (a[0] === 6) return;                   // auto-tuning probe padding - ignore
       if (a[0] === 2) decodeAudio(a.subarray(1));
       else if (a[0] === 3) renderFrame(a.subarray(1));
       else decodeH264(ev.data);
@@ -925,7 +952,8 @@ async function connect() {
     if (m.type === "speedtest-done") { finishPathTest(); }
     else if (m.type === "host-up") { speed.hostUp = m.mbps == null ? false : m.mbps; speed.hostUpRunning = false; pollStats(); }
     else if (m.type === "pong") { wsPing = Math.round(performance.now() - m.t); if (isWs()) recordLag(wsPing); }
-    else if (m.type === "codec-info") { setupDecoder(m.codec); }
+    else if (m.type === "codec-info") { setupDecoder(m.codec, m.w, m.h); }
+    else if (m.type === "auto-state") { onAutoState(m); }
     else if (m.type === "offer") {
       if (isWs()) return;   // ignore WebRTC in WebSocket modes
       dbg("Offer received from host ✓", "ok"); await handleOffer(m);
@@ -947,15 +975,27 @@ function requestStream() {
   const codec = S.mode === "gpu" ? "h264" : "jpeg";
   dbg("Requesting " + (codec === "h264" ? "GPU H.264" : "JPEG") + " stream…");
   h264Rx = 0;
-  wsSend({ type: "start-stream", ack: true, codec, fps: curFps, scale: curScale, quality: S.quality, maxbr: S.maxbr, cursor: S.cursor, gameinput: S.gameinput, cursorhide: S.cursorhide });
+  autoState = null;
+  // Start auto-tuning from what worked last time (if recent), so it doesn't
+  // have to feel its way up from scratch.
+  const recent = S.lastEst > 0 && Date.now() - S.lastEstT < 12 * 3600e3;
+  wsSend({ type: "start-stream", ack: true, pad: true, codec, fps: curFps, scale: curScale, quality: S.quality, maxbr: S.maxbr,
+           profile: S.profile, bwhint: recent ? S.lastEst : undefined,
+           cursor: S.cursor, gameinput: S.gameinput, cursorhide: S.cursorhide });
   if (S.audio) { setupAudio(); wsSend({ type: "enable-audio" }); }
   if (S.mic) startMic();
 }
 
 // ---- GPU H.264 decode (WebCodecs) -----------------------------------------
-let decoder = null, waitingKey = true, chunkTs = 0;
-function setupDecoder(codecStr) {
+let decoder = null, waitingKey = true, chunkTs = 0, decKey = "";
+function setupDecoder(codecStr, w, h) {
   if (!("VideoDecoder" in window)) { dbg("No WebCodecs in this browser — use JPEG mode.", "bad"); return; }
+  // Auto-tuning rebuilds the encoder when it changes bitrate. Same codec and
+  // size: keep the decoder (the new stream starts with a keyframe anyway) -
+  // tearing it down would add a visible hitch.
+  const key = codecStr + "|" + w + "x" + h;
+  if (decoder && decoder.state === "configured" && key === decKey) return;
+  decKey = key;
   try {
     if (decoder) { try { decoder.close(); } catch {} }
     waitingKey = true; chunkTs = 0;
@@ -1306,12 +1346,34 @@ document.addEventListener("keyup", (e) => {
   sendInput({ type: "keyup", code: e.code, key: e.key });
 });
 
+// ---- Auto-tuning state from the host (GPU mode) ---------------------------
+// The host measures the connection from our frame acks and picks bitrate /
+// frame rate / resolution for the chosen profile; it reports once a second.
+let autoState = null, lastEstSave = 0;
+const PROFILE_NAMES = { balanced: "Auto", performance: "Performance", quality: "Quality", manual: "Manual" };
+function onAutoState(m) {
+  autoState = m;
+  if (m.profile !== "manual" && m.est > 0 && Date.now() - lastEstSave > 10000) {
+    lastEstSave = Date.now();
+    S.lastEst = m.est; S.lastEstT = Date.now(); saveSettings();   // start point for next time
+  }
+}
+function tuneText() {
+  if (!autoState || S.mode !== "gpu") return null;
+  const a = autoState;
+  const name = PROFILE_NAMES[a.profile] || a.profile;
+  const res = canvas.width ? `${canvas.width}×${canvas.height}` : Math.round(a.scale * 100) + "%";
+  const q = a.qd > 40 ? ` <span style="color:#ffd479">+${a.qd} ms queue</span>` : "";
+  return `${name} · ${res} · ${a.fps} fps · ${a.cap} Mbps <span style="opacity:.7">(link ~${a.est})</span>${q}`;
+}
+
 // ---- Adaptive quality -----------------------------------------------------
 // Instead of a hard cap, watch the real latency: when it climbs (server/relay
 // is stressed) back off frame rate, then resolution; when it's healthy, recover
 // toward the user's chosen settings. This keeps input responsive automatically.
 function adaptQuality() {
   if (!connected || !S.adaptive || curLag == null || baseLag == null) return;
+  if (S.mode === "gpu" && S.profile !== "manual") return;   // the host auto-tunes
   const now = performance.now();
   if (now - lastAdapt < 2000) return;             // don't thrash
   const buildup = curLag - baseLag;               // queue delay above the floor
@@ -1342,7 +1404,8 @@ async function pollStats() {
     const st = {
       mode: S.mode === "gpu" ? "GPU H.264" : "JPEG",
       ping: wsPing == null ? "–" : wsPing + " ms",
-      fps: `${fpsShown} / ${curFps}`,
+      fps: `${fpsShown} / ${autoState && S.mode === "gpu" ? autoState.fps : curFps}`,
+      tune: tuneText(),
       res: `${canvas.width}×${canvas.height}`,
       rate: r == null ? "–" : fmtMbps(r),
       audio: S.audio ? audioDelayMs + " ms" : null,

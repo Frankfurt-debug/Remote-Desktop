@@ -51,6 +51,11 @@ from aiortc import (
 from aiortc.sdp import candidate_from_sdp
 import av
 from av import AudioFrame, VideoFrame
+try:
+    from av.video.reformatter import Interpolation as _Interp
+    _FAST_BILINEAR = _Interp.FAST_BILINEAR
+except Exception:                      # older PyAV: name string works too
+    _FAST_BILINEAR = "FAST_BILINEAR"
 
 # ----------------------------------------------------------------------------
 # Config
@@ -61,7 +66,7 @@ MONITOR = int(os.environ.get("MONITOR", "1"))   # mss monitor index (1 = primary
 FPS = int(os.environ.get("FPS", "30"))
 # Self-hosted tunnel + directory: spawn cloudflared, grab the trycloudflare URL,
 # and publish it to the directory server under ROOM so viewers find it by code.
-TUNNEL = os.environ.get("TUNNEL")                 # set to "1" to enable
+TUNNEL = os.environ.get("TUNNEL", "").strip().lower() in ("1", "true", "yes", "on")   # "1" to enable
 LOCAL_PORT = os.environ.get("LOCAL_PORT", "8080")
 DIRECTORY_URL = os.environ.get("DIRECTORY_URL", "wss://remote-desktop-signaling.onrender.com")
 CLOUDFLARED = os.environ.get("CLOUDFLARED", r"C:\Program Files (x86)\cloudflared\cloudflared.exe")
@@ -617,11 +622,14 @@ NVENC_CQ = int(os.environ.get("NVENC_CQ", "23"))
 _video_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video")
 
 
-def make_nvenc(w: int, h: int, fps: int, bitrate: int):
-    """Create a low-latency H.264 NVENC encoder for the given size/fps/bitrate."""
+def make_nvenc(w: int, h: int, fps: int, bitrate: int, cq: int = NVENC_CQ,
+               pix_fmt: str = "bgra"):
+    """Create a low-latency H.264 NVENC encoder for the given size/fps/bitrate.
+    pix_fmt "bgra" at full size (the GPU converts), "nv12" when scaled (we
+    scale + convert in one fast CPU pass, ~3.6 ms vs ~13 ms for a BGRA scale)."""
     enc = av.codec.CodecContext.create("h264_nvenc", "w")
     enc.width, enc.height = w, h
-    enc.pix_fmt = "bgra"            # GPU does BGRA -> YUV; no CPU conversion
+    enc.pix_fmt = pix_fmt
     enc.framerate = fractions.Fraction(fps, 1)
     enc.time_base = fractions.Fraction(1, fps)
     enc.bit_rate = bitrate
@@ -635,7 +643,7 @@ def make_nvenc(w: int, h: int, fps: int, bitrate: int):
     # Small VBV buffer (~2 frames): no single huge frame can stall the pipe.
     # no-scenecut: never insert surprise keyframes (they're 20-50x bigger).
     enc.options = {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0",
-                   "rc": "vbr", "cq": str(NVENC_CQ), "maxrate": str(bitrate),
+                   "rc": "vbr", "cq": str(cq), "maxrate": str(bitrate),
                    "bufsize": str(int(bitrate / fps * 2)), "no-scenecut": "1"}
     enc.open()      # open now so a failure shows up here, not mid-encode
     return enc
@@ -711,20 +719,21 @@ def grab_at(deadline: float, monitor_index: int):
 
 
 def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float = 0.0,
-               cap: int = MAX_BITRATE):
+               cap: int = MAX_BITRATE, cq: int = NVENC_CQ):
     """Wait for the frame's deadline, then capture + encode one frame (capturing
     at the last moment = freshest picture). Runs on _video_thread only.
     Returns (codec_info_or_None, [tagged packet bytes])."""
     sleep_until(deadline)
     arr, ml, mt = _grab(MONITOR)
     cap_h, cap_w = arr.shape[0], arr.shape[1]
+    vs["cap_wh"] = (cap_w, cap_h)
     # Size the encoder from the ACTUAL captured frame (handles DPI scaling and
     # games that switch resolution - the client canvas then matches).
     w = max(2, int(cap_w * scale)) & ~1
     h = max(2, int(cap_h * scale)) & ~1
     if vs.get("sw") and time.time() >= vs.get("sw_retry", 0):
         vs["cur"] = None                     # time to try NVENC again
-    if (w, h, fps, cap) != vs["cur"]:
+    if (w, h, fps, cap, cq) != vs["cur"]:
         if vs["enc"] is not None:
             try:
                 for _p in vs["enc"].encode(None):
@@ -736,12 +745,13 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
         bitrate = 300_000_000 if cap <= 0 else max(800_000, cap)
         vs["enc"] = None
         try:
-            vs["enc"] = make_nvenc(w, h, fps, bitrate)
+            vs["enc"] = make_nvenc(w, h, fps, bitrate, cq,
+                                   "bgra" if (w, h) == (cap_w, cap_h) else "nv12")
             if vs.get("sw"):
                 print("NVENC is available again - back on the GPU encoder")
             vs["sw"] = False
             vs["nv_fails"] = 0
-            print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps (BGRA in)")
+            print(f"NVENC: {w}x{h}@{fps} {bitrate // 1000}kbps cq{cq}")
         except Exception as e:
             global _nvenc_selfcheck_done
             vs["nv_fails"] = vs.get("nv_fails", 0) + 1
@@ -760,7 +770,7 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
             vs["sw"] = True
             vs["sw_retry"] = time.time() + NVENC_RETRY_S
             print(f"x264 (CPU): {w}x{h}@{fps} {sw_rate // 1000}kbps")
-        vs["cur"] = (w, h, fps, cap)
+        vs["cur"] = (w, h, fps, cap, cq)
         vs["need_info"] = True
     frame, view = bgra_frame(arr)
     if cursor:
@@ -768,7 +778,8 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
     if vs.get("sw"):
         frame = frame.reformat(width=w, height=h, format="yuv420p")
     elif (w, h) != (cap_w, cap_h):
-        frame = frame.reformat(width=w, height=h)
+        frame = frame.reformat(width=w, height=h, format="nv12",
+                               interpolation=_FAST_BILINEAR)
     frame.pts = vs["pts"]
     frame.time_base = fractions.Fraction(1, fps)
     vs["pts"] += 1
@@ -780,6 +791,361 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
             vs["need_info"] = False
         out.append((b"\x01" if pkt.is_keyframe else b"\x00") + data)
     return info, out
+
+
+# ----------------------------------------------------------------------------
+# Auto-tuning for GPU mode
+# ----------------------------------------------------------------------------
+# The viewer acks every video frame, so the host knows, per frame, how long it
+# took to arrive (round trip). The lowest recent round trip is the bare network
+# delay; anything above it is queueing = the connection is full. From that and
+# the measured delivered rate we keep an estimate of the link speed (est) and
+# pick bitrate cap / frame rate / resolution for the chosen profile.
+#
+# Changing bitrate, fps or resolution needs a new encoder, which starts with a
+# keyframe (5-10x a normal frame = a small hitch). So those changes are made
+# rarely and only after a trend holds. Instant, hitch-free relief comes from the
+# in-flight window instead: when the link backs up we skip capturing frames
+# until it drains, which caps latency without any keyframe.
+
+# (cq = constant-quality level, lower = sharper; ladder = (scale, fps) from best
+# to most reduced; headroom = share of the estimated link speed we use)
+PROFILES = {
+    # Always 100% resolution at the sharpest setting. The encoder stays the
+    # same; the frame rate is paced to what the link carries (24..max), which
+    # changes smoothly and never needs a new encoder / keyframe.
+    "quality":     {"cq": 19, "headroom": 0.90, "ladder": [(1.0, 60)], "min_fps": 24,
+                    "budget_fps": 40},
+    # Middle ground.
+    "balanced":    {"cq": 22, "headroom": 0.85,
+                    "ladder": [(1.0, 60), (0.83, 60), (0.83, 45), (0.67, 45), (0.67, 30), (0.5, 30)]},
+    # Holds 60 fps; gives up sharpness and resolution first.
+    "performance": {"cq": 25, "headroom": 0.80,
+                    "ladder": [(1.0, 60), (0.83, 60), (0.67, 60), (0.5, 60), (0.5, 45), (0.5, 30)]},
+}
+REF_BPS = 12_000_000          # ~what 1080p60 fast motion needs to look good at cq 22
+LEVEL_SLACK = 0.5             # a level is fine at half its full need (VBR degrades gently)
+AUTO_MIN_BPS = 1_000_000
+NO_CAP_BPS = 100_000_000      # ceiling when the viewer chose "No cap"
+
+
+def level_need(scale: float, fps: int, cq: int, area: float) -> float:
+    """Rough bits/s a (scale, fps, cq) level wants for fast motion."""
+    return REF_BPS * area * scale * scale * (fps / 60) ** 0.75 * 1.12 ** (22 - cq)
+
+
+class AutoTuner:
+    def __init__(self):
+        self.profile = "balanced"
+        self.maxfps = 60
+        self.ceiling = NO_CAP_BPS
+        self.est = 10_000_000             # estimated usable link speed (bits/s)
+        self.sent = {}                    # frame n -> (send time, bytes)
+        self.last_acked = 0
+        self.top_sent = 0
+        self.rtts = []                    # (time, rtt, frame bits)
+        self.acked_log = []               # (time, bytes)
+        self.sent_log = []                # (time, bytes)
+        self.min_rtt = None
+        self.qd = 0.0                     # queueing delay (s)
+        self.delivered = 0.0              # bits/s acked over the last second
+        self.sent_rate = 0.0
+        self.blocked = 0.0
+        self.cong_t = 0.0
+        self.clear_t = 0.0
+        self.last_tick = None
+        self.last_decrease = -1e9
+        self.last_probe = -1e9
+        self.last_change = -1e9
+        self.knee = None                  # link speed seen the last time it backed up
+        self.knee_t = -1e9
+        self.can_pad = False              # viewer understands padding (tag 6)
+        self.probe_until = None           # probing with padding until this time
+        self.probe_rate = 0.0
+        self.probe_bad = False
+        self.grace_until = -1e9           # ignore the queue a probe left behind
+        self.q_fps = 60.0                 # Quality profile: paced frame rate
+        self.level = 0
+        self.applied = None               # (scale, fps, cap, cq)
+
+    # -- settings from the viewer -------------------------------------------
+    def configure(self, profile, maxfps, ceiling, hint_mbps=None):
+        profile = profile if profile in PROFILES or profile == "manual" else "balanced"
+        if profile != self.profile:
+            self.profile = profile
+            self.level = 0
+            self.applied = None           # re-decide right away
+        self.maxfps = max(10, min(60, int(maxfps or 60)))
+        self.ceiling = NO_CAP_BPS if ceiling <= 0 else max(AUTO_MIN_BPS, ceiling)
+        if hint_mbps:
+            try:
+                self.est = float(hint_mbps) * 1_000_000
+            except (TypeError, ValueError):
+                pass
+        self.est = max(AUTO_MIN_BPS, min(self.est, self.ceiling))
+
+    # -- measurements ---------------------------------------------------------
+    def on_send(self, n, size, t):
+        self.sent[n] = (t, size)
+        self.top_sent = n
+        self.sent_log.append((t, size))
+
+    def on_ack(self, n, t):
+        n = min(int(n), self.top_sent)
+        if n <= self.last_acked:
+            return
+        for k in range(self.last_acked + 1, n + 1):
+            st = self.sent.pop(k, None)
+            if st is None:
+                continue
+            self.acked_log.append((t, st[1]))
+            if k == n:
+                self.rtts.append((t, t - st[0], st[1] * 8))
+        self.last_acked = n
+
+    def on_blocked(self, dt):
+        self.blocked += dt
+
+    def _grow(self, t, factor):
+        """Try a higher link estimate. With padding: send est*factor worth of
+        data for ~1 s (video + throwaway bytes) and only accept it if nothing
+        queues up - the real video bitrate doesn't change while testing, so
+        probing never costs a keyframe. Without padding: just raise est."""
+        target = min(self.ceiling, self.est * factor)
+        if self.can_pad:
+            if t < self.grace_until:
+                return                    # don't probe while a keyframe drains
+            self.probe_until, self.probe_rate, self.probe_bad = t + 1.0, target, False
+        else:
+            self.est = target
+        self.last_probe = t
+
+    def _wants_more(self, cap_now):
+        """Would more bandwidth be used? Quality: when fps is held below max.
+        Others: when the video is pressing against its bitrate cap."""
+        if self.profile == "quality":
+            return self.q_fps < self.maxfps - 0.5
+        return bool(cap_now) and self.sent_rate >= 0.7 * cap_now
+
+    def bits_per_frame(self):
+        n = len(self.sent_log)
+        return self.sent_rate / n if n else 0.0
+
+    def _after_change(self, t):
+        """A new encoder starts with a keyframe (5-10x a normal frame). On a
+        slow link it briefly queues up - that's expected, not congestion, so
+        don't react to it (otherwise each change would trigger another cut)."""
+        cap = self.applied[2] if self.applied else self.est
+        burst_s = 200_000 * 8 / max(AUTO_MIN_BPS, min(cap, self.est))   # ~200 KB keyframe
+        self.grace_until = max(self.grace_until, t + min(3.0, 0.6 + burst_s))
+        self.cong_t = 0.0
+
+    def pad_bytes(self, t, video_bytes, fps):
+        """Padding to send after a frame while a probe is running."""
+        if self.probe_until is None or t > self.probe_until:
+            return 0
+        extra = self.probe_rate / max(1, fps) / 8 - video_bytes
+        return int(max(0, min(extra, 512_000)))
+
+    def window(self, fps):
+        """Max frames in flight: the bare network delay plus ~60 ms of queue."""
+        rtt = self.min_rtt if self.min_rtt is not None else 0.05
+        return max(3, min(40, int((rtt + 0.06) * fps) + 2))
+
+    # -- every ~250 ms ----------------------------------------------------------
+    def tick(self, t, cap_now):
+        dt = 0.25 if self.last_tick is None else max(0.001, t - self.last_tick)
+        self.last_tick = t
+        # 30 s of history: the lowest round trip in it = bare network delay
+        # (a queue that lasted 10 s would otherwise start to look "normal").
+        self.rtts = [x for x in self.rtts if x[0] > t - 30]
+        self.acked_log = [x for x in self.acked_log if x[0] > t - 1]
+        self.sent_log = [x for x in self.sent_log if x[0] > t - 1]
+        # A big frame takes longer to transmit than a small one - that's not
+        # queueing. Subtract each frame's own transmit time (at the estimated
+        # link speed) so only real backlog counts. (If est is too low this
+        # over-corrects, reads "clear", and est rises: it self-corrects.)
+        # The baseline comes from the raw round trips (small frames make it).
+        rate = max(AUTO_MIN_BPS, self.est)
+        if self.rtts:
+            self.min_rtt = min(r for _, r, _ in self.rtts)
+        base = self.min_rtt or 0.0
+        recent = sorted(max(base, r - bits / rate) for ts, r, bits in self.rtts if ts > t - 0.5)
+        qd_peak = 0.0
+        if recent:
+            self.qd = max(0.0, recent[len(recent) // 2] - base)
+            qd_peak = max(0.0, recent[-1] - base)
+        elif self.sent:
+            oldest = min(v[0] for v in self.sent.values())
+            self.qd = max(0.0, (t - oldest) - base) if t - oldest > 0.2 else 0.0
+        else:
+            self.qd = 0.0
+        self.delivered = sum(b for _, b in self.acked_log) * 8
+        self.sent_rate = sum(b for _, b in self.sent_log) * 8
+        blocked_frac = self.blocked / dt
+        self.blocked = 0.0
+        congested = self.qd > 0.04 or blocked_frac > 0.3
+        if self.probe_until is not None:
+            if congested or qd_peak > 0.03:
+                # Our own padding filled the link: that speed is too much.
+                # Stop at once; not a reason to cut the video bitrate.
+                self.probe_until = None
+                self.knee = max(AUTO_MIN_BPS, self.est)
+                self.knee_t = t
+                self.cong_t = 0.0
+                self.clear_t = 0.0
+                self.grace_until = t + 1.0
+                return
+            if t >= self.probe_until:
+                self.probe_until = None
+                if not self.probe_bad:
+                    self.est = max(self.est, self.probe_rate)
+            else:
+                return                        # still probing
+        if congested and t < self.grace_until:
+            self.clear_t = 0.0                # probe leftovers draining
+        elif congested:
+            self.cong_t += dt
+            self.clear_t = 0.0
+        else:
+            self.clear_t += dt
+            self.cong_t = max(0.0, self.cong_t - dt)
+        if self.cong_t >= 0.5 and t - self.last_decrease >= 0.5:
+            # Full link: what got through is about what it can carry. Remember
+            # it (the "knee") so we don't keep pushing past it.
+            # Cuts follow the measured delivery rate and don't compound while
+            # the queue from before the last cut is still draining. If the link
+            # is backed up although we got plenty through, something else is
+            # using it (a game, a download): step back 15%, at most every 2 s.
+            severe = self.qd > 0.15
+            measured = 0.9 * self.delivered
+            if measured < self.est:
+                target = measured
+            elif t - self.last_decrease >= 2.0:
+                target = 0.85 * self.est
+            else:
+                target = self.est
+            floor = (0.3 if severe else 0.5) * self.est
+            self.est = max(AUTO_MIN_BPS, floor, target)
+            self.knee = max(AUTO_MIN_BPS, self.delivered)
+            self.knee_t = t
+            self.last_decrease = t
+            self.cong_t = 0.0
+        elif (self.clear_t >= 1.5 and t - self.last_decrease >= 4.0
+              and self._wants_more(cap_now) and self.est < self.ceiling):
+            # Using most of the cap with no queueing: try a bit more.
+            if self.knee is None or t - self.knee_t > 20:
+                # Never backed up (or long ago): ramp up quickly.
+                if t - self.last_probe >= 1.5:
+                    self._grow(t, 1.3 if self.knee is None else 1.15)
+            elif self.est < 0.95 * self.knee:
+                if t - self.last_probe >= 2.0:
+                    self._grow(t, min(1.15, 0.95 * self.knee / self.est))
+            elif t - self.last_probe >= 8.0:
+                # At the known limit: only nudge past it now and then, in case
+                # the connection got faster.
+                self._grow(t, 1.1)
+        self.est = max(AUTO_MIN_BPS, min(self.est, self.ceiling))
+
+    # -- choose settings --------------------------------------------------------
+    def decide(self, t, area, manual):
+        """manual = (scale, fps, cap, cq) for the Manual profile.
+        Returns the (scale, fps, cap, cq) to encode with."""
+        if self.profile == "manual":
+            self.applied = (*manual, manual[1])
+            return self.applied
+        p = PROFILES[self.profile]
+        cq = p["cq"]
+        if self.profile == "quality":
+            return self._decide_quality(t, p)
+        cap_target = int(max(AUTO_MIN_BPS, min(self.ceiling, self.est * p["headroom"])))
+        ladder = []
+        for sc, f in p["ladder"]:
+            lv = (sc, min(f, self.maxfps))
+            if lv not in ladder:
+                ladder.append(lv)
+        want = len(ladder) - 1
+        for i, (sc, f) in enumerate(ladder):
+            if level_need(sc, f, cq, area) * LEVEL_SLACK <= cap_target:
+                want = i
+                break
+        if self.applied is None or len(self.applied) < 5 or self.applied[3] != cq:
+            self.level = want
+            self.applied = (*ladder[want], cap_target, cq, ladder[want][1])
+            self.last_change = t
+            self._after_change(t)
+            return self.applied
+        level = min(self.level, len(ladder) - 1)
+        cap_cur = self.applied[2]
+        if want > level:                                   # need to reduce
+            level_new = want
+        elif want < level:                                 # could improve: be sure
+            sc, f = ladder[level - 1]
+            ok = level_need(sc, f, cq, area) * LEVEL_SLACK * 1.2 <= cap_target
+            level_new = level - 1 if ok else level
+        else:
+            level_new = level
+        # Each cap change costs a keyframe: lower it as soon as it's 10% too
+        # high, raise it only once there's 25% more room.
+        cap_new = cap_cur
+        if cap_target < cap_cur * 0.9 or cap_target > cap_cur * 1.25:
+            cap_new = cap_target
+        worse = level_new > level or cap_new < cap_cur
+        better = level_new < level or cap_new > cap_cur
+        if worse and t - self.last_change >= 1.0:
+            pass
+        elif better and not worse and t - self.last_change >= 6.0 and self.clear_t >= 3.0:
+            pass
+        else:
+            return self.applied
+        self.level = level_new
+        self.applied = (*ladder[level_new], cap_new, cq, ladder[level_new][1])
+        self.last_change = t
+        self._after_change(t)
+        return self.applied
+
+    def _decide_quality(self, t, p):
+        cq, enc_fps = p["cq"], self.maxfps
+        # Encoder cap: each frame may be as big as the link carries at 40 fps.
+        # Typical content stays at full sharpness up to 60 fps; only extreme
+        # motion trims sharpness a little, so the frame rate stays >= ~40.
+        # (24 fps is the floor if the estimate is off.) Rebuilt only on big
+        # moves of the estimate.
+        cap_target = int(min(self.ceiling, max(2_000_000,
+                                               0.9 * self.est * enc_fps / p["budget_fps"])))
+        if self.applied is None or len(self.applied) < 5 or self.applied[3] != cq \
+                or self.applied[4] != enc_fps:
+            cap = cap_target
+            self._after_change(t)
+            self.last_change = t
+        else:
+            cap = self.applied[2]
+            down = cap_target < cap * 0.8 and t - self.last_change >= 1.0
+            up = cap_target > cap * 1.5 and t - self.last_change >= 6.0 and self.clear_t >= 3.0
+            if down or up:
+                cap = cap_target
+                self._after_change(t)
+                self.last_change = t
+        # Frame rate the link can carry at this quality, from the real size of
+        # recent frames. Down quickly, up gently (+4 fps per 250 ms).
+        bpf = self.bits_per_frame()
+        fit = self.maxfps if bpf <= 0 else 0.9 * self.est / bpf
+        fit = max(p["min_fps"], min(self.maxfps, fit))
+        if fit < self.q_fps:
+            self.q_fps = fit
+        elif self.clear_t >= 1.0:
+            self.q_fps = min(fit, self.q_fps + 4)
+        fps = int(round(self.q_fps))
+        self.applied = (1.0, fps, cap, cq, enc_fps)
+        return self.applied
+
+    def report(self):
+        sc, fps, cap, cq, _ = self.applied or (1.0, 0, 0, 0, 0)
+        return {"type": "auto-state", "profile": self.profile,
+                "est": round(self.est / 1e6, 1), "cap": round(cap / 1e6, 1),
+                "fps": fps, "scale": sc, "cq": cq,
+                "qd": round(self.qd * 1000), "rtt": round((self.min_rtt or 0) * 1000),
+                "rate": round(self.delivered / 1e6, 1)}
 
 
 async def wait_ice_gathering_complete(pc: RTCPeerConnection) -> None:
@@ -902,22 +1268,58 @@ async def connect_once():
             frames = 0
             stream_state["acked"] = 0
             ack_evt = stream_state["ack_evt"] = asyncio.Event()
+            tuner = stream_state["tuner"] = AutoTuner()
+            tuner.can_pad = bool(stream_state.get("pad"))
+            pad_src = os.urandom(512_000)   # random: can't be compressed away
+            tuner.configure(stream_state.get("profile", "balanced"), stream_state["fps"],
+                            _cap_bits(stream_state.get("maxbr")), stream_state.get("bwhint"))
+            params = None
+            last_tick = last_report = 0.0
+            block_since = None
             next_t = time.perf_counter()
             while stream_state["run"]:
-                # Flow control: if the viewer acks frames, keep at most ACK_WINDOW
-                # unacknowledged frames in flight, so latency can't pile up in
-                # network buffers; fps follows the real bandwidth. We wake the
-                # instant an ack arrives (event, not polling). After 1 s without
-                # acks we send anyway, in case acks were lost.
-                if stream_state.get("ack") and frames - stream_state["acked"] >= ACK_WINDOW:
-                    ack_evt.clear()
+                now = time.perf_counter()
+                if params is None or now - last_tick >= 0.25:
+                    last_tick = now
+                    tuner.configure(stream_state.get("profile", "balanced"), stream_state["fps"],
+                                    _cap_bits(stream_state.get("maxbr")))
+                    tuner.tick(now, params[2] if params else 0)
+                    cw, ch = vs.get("cap_wh", (SCREEN_W, SCREEN_H))
+                    manual = (float(stream_state["scale"]),
+                              max(1, min(60, int(stream_state["fps"]))),
+                              _cap_bits(stream_state.get("maxbr")), NVENC_CQ)
+                    new = tuner.decide(now, cw * ch / (1920 * 1080), manual)
+                    # (fps alone changes freely in Quality - not worth a line)
+                    if (params and tuner.profile != "manual"
+                            and (new[0], new[2], new[3], new[4]) != (params[0], params[2], params[3], params[4])):
+                        print(f"auto ({tuner.profile}): {round(new[0] * 100)}% @ {new[1]} fps, "
+                              f"cap {new[2] / 1e6:.1f} Mbps (link ~{tuner.est / 1e6:.1f} Mbps)")
+                    params = new
+                if now - last_report >= 1.0:
+                    last_report = now
                     try:
-                        await asyncio.wait_for(ack_evt.wait(), 1.0)
-                        continue
-                    except asyncio.TimeoutError:
-                        pass
-                fps = max(1, min(60, int(stream_state["fps"])))
+                        await ws.send(json.dumps(tuner.report()))
+                    except Exception:
+                        break
+                scale, fps, cap, cq, enc_fps = params
                 interval = 1.0 / fps
+                # Flow control: at most window() frames in flight (bare network
+                # delay + ~60 ms). When the link backs up we skip frames instead
+                # of queueing them: latency stays low, no keyframe needed. We
+                # wake the instant an ack arrives. After 1 s without any ack we
+                # send anyway, in case acks were lost.
+                if stream_state.get("ack") and frames - stream_state["acked"] >= tuner.window(fps):
+                    block_since = block_since or now
+                    if now - block_since < 1.0:
+                        ack_evt.clear()
+                        t_wait = time.perf_counter()
+                        try:
+                            await asyncio.wait_for(ack_evt.wait(), 0.25)
+                        except asyncio.TimeoutError:
+                            pass
+                        tuner.on_blocked(time.perf_counter() - t_wait)
+                        continue
+                block_since = None
                 if stream_state.get("force_key"):
                     vs["cur"] = None            # rebuild encoder -> emits a keyframe
                     stream_state["force_key"] = False
@@ -930,14 +1332,19 @@ async def connect_once():
                     next_t = now
                 try:
                     info, pkts = await loop.run_in_executor(
-                        _video_thread, nvenc_step, vs, fps,
-                        float(stream_state["scale"]), bool(stream_state["cursor"]), next_t,
-                        _cap_bits(stream_state.get("maxbr")))
+                        _video_thread, nvenc_step, vs, enc_fps, scale,
+                        bool(stream_state["cursor"]), next_t, cap, cq)
                     if info:
                         await ws.send(json.dumps(info))
+                    vbytes = 0
                     for p in pkts:
                         await ws.send(p)
                         frames += 1
+                        vbytes += len(p)
+                        tuner.on_send(frames, len(p), time.perf_counter())
+                    pad = tuner.pad_bytes(time.perf_counter(), vbytes, fps)
+                    if pad:
+                        await ws.send(bytes([6]) + pad_src[:pad])   # 0x06 = probe padding
                 except Exception as e:
                     print("nvenc error:", e)
                     await asyncio.sleep(0.3)
@@ -1052,15 +1459,18 @@ async def connect_once():
             async def on_state():
                 print("connection state:", pc.connectionState)
 
-            await pc.setLocalDescription(await pc.createOffer())
-            await wait_ice_gathering_complete(pc)
+            mypc = pc
+            await mypc.setLocalDescription(await mypc.createOffer())
+            await wait_ice_gathering_complete(mypc)
+            if pc is not mypc or stream_state["run"]:
+                return          # viewer switched to GPU/JPEG mode meanwhile
 
             # Print which candidate types the host gathered. For a relay-only
             # viewer to connect, this MUST include "relay" — otherwise the host
             # can't allocate on the TURN server (and forced-relay will fail).
             cand_types = [
                 line.split("typ ", 1)[1].split()[0]
-                for line in pc.localDescription.sdp.splitlines()
+                for line in mypc.localDescription.sdp.splitlines()
                 if "candidate:" in line and "typ " in line
             ]
             print("host ICE candidates:", cand_types or ["(none)"])
@@ -1069,7 +1479,7 @@ async def connect_once():
 
             await ws.send(json.dumps({
                 "type": "offer",
-                "sdp": pc.localDescription.sdp,
+                "sdp": mypc.localDescription.sdp,
             }))
             print("offer sent")
 
@@ -1121,7 +1531,8 @@ async def connect_once():
                 if pc:
                     await pc.close()
                     pc = None
-                for k in ("fps", "scale", "quality", "cursor", "codec", "ack", "maxbr"):
+                for k in ("fps", "scale", "quality", "cursor", "codec", "ack", "maxbr",
+                          "profile", "bwhint", "pad"):
                     if k in msg:
                         stream_state[k] = msg[k]
                 if "gameinput" in msg:
@@ -1180,6 +1591,8 @@ async def connect_once():
 
             elif mtype == "ack":
                 stream_state["acked"] = int(msg.get("n", 0))
+                if stream_state.get("tuner"):
+                    stream_state["tuner"].on_ack(stream_state["acked"], time.perf_counter())
                 if stream_state.get("ack_evt"):
                     stream_state["ack_evt"].set()
 
@@ -1192,9 +1605,14 @@ async def connect_once():
                 handle_input(msg)
 
             elif mtype == "config":
-                for k in ("fps", "scale", "quality", "cursor", "maxbr"):
+                for k in ("fps", "scale", "quality", "cursor", "maxbr", "profile"):
                     if k in msg:
                         stream_state[k] = msg[k]
+                if msg.get("bwhint") and stream_state.get("tuner"):
+                    # A fresh speed test result: start from it.
+                    tu = stream_state["tuner"]
+                    tu.est = float(msg["bwhint"]) * 1_000_000
+                    tu.knee, tu.knee_t = tu.est / 0.95, time.perf_counter()
                 if "gameinput" in msg:
                     GAME_INPUT = bool(msg["gameinput"])
                 if "cursorhide" in msg:
