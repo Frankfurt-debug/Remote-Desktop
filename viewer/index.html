@@ -919,6 +919,7 @@ async function connect() {
   dbg("Opening WebSocket: " + wsUrl + (S.mode === "wsvideo" ? "  [WebSocket video mode]" : ""));
   ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
+  const myWs = ws;   // handlers below ignore events from an old, replaced socket
   ws.onopen = () => {
     dbg("WebSocket OPEN ✓ — signaling reachable", "ok");
     wsSend({ type: "register", role: "viewer", room: effRoom });
@@ -961,13 +962,22 @@ async function connect() {
     else if (m.type === "host-ready") { dbg("Host is ready"); if (isWs()) requestStream(); }
     else if (m.type === "peer-left") {
       dbg("Host signaling dropped", "warn");
-      // If media is still flowing, keep it (WebRTC is independent of signaling).
-      // Otherwise try to reconnect (e.g. the host restarted).
-      if (!connected) scheduleReconnect();
+      // WebRTC media can outlive signaling - keep it. GPU/JPEG video rides this
+      // socket, so it's gone: reconnect (e.g. the host restarted).
+      if (!connected || isWs()) scheduleReconnect();
     }
   };
-  ws.onclose = () => { clearInterval(ws._ka); clearInterval(ws._ping); dbg("WebSocket CLOSED (media keeps running if already connected)", "warn"); setStatus("signaling closed"); };
-  ws.onerror = () => { dbg("WebSocket ERROR ✗ — blocked, offline, or wrong URL", "bad"); setStatus("signaling error — is the server URL right / blocked?"); };
+  myWs.onclose = () => {
+    clearInterval(myWs._ka); clearInterval(myWs._ping);
+    if (ws !== myWs) return;                 // an old socket we already replaced
+    dbg("WebSocket CLOSED", "warn");
+    // Not connected yet (e.g. the directory still pointed at the host's old
+    // tunnel right after it restarted), or GPU/JPEG video lost with the
+    // socket: look the code up again and reconnect. WebRTC keeps running.
+    if (wantConnected && (!connected || isWs())) scheduleReconnect();
+    else setStatus("signaling closed");
+  };
+  myWs.onerror = () => { if (ws === myWs) { dbg("WebSocket ERROR ✗ — host restarting, offline, or blocked; retrying…", "bad"); setStatus("can't reach the host — retrying…"); } };
 }
 
 // ---- WebSocket video mode -------------------------------------------------

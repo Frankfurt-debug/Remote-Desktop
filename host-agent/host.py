@@ -27,6 +27,7 @@ Notes:
 
 import asyncio
 import ctypes
+import logging
 import fractions
 import io
 import json
@@ -349,29 +350,76 @@ def _grab_mss(monitor_index: int):
     return arr, mon["left"], mon["top"]
 
 
+_last_said = {}
+
+
+def say_every(key: str, seconds: float, text: str) -> None:
+    """Print a message at most once per `seconds` (instead of 60x a second)."""
+    now = time.time()
+    if now - _last_said.get(key, 0) >= seconds:
+        _last_said[key] = now
+        print(text)
+
+
+EXCLUSIVE_HINT = ("screen capture paused: a fullscreen app has exclusive access to the "
+                  "display. Set the game to Borderless / Windowed-fullscreen to stream "
+                  "it. (Showing the last frame meanwhile; resumes by itself.)")
+
+
+class _DxcamLogFilter(logging.Handler):
+    """dxcam logs a warning on EVERY frame while a game holds exclusive
+    fullscreen (or during a mode switch). Replace that flood with one clear
+    line every 15 s."""
+    def emit(self, record):
+        msg = record.getMessage()
+        if "access loss" in msg or "Output change" in msg or "transition" in msg:
+            say_every("exclusive", 15, EXCLUSIVE_HINT)
+        elif record.levelno >= logging.ERROR:
+            say_every("dxcam:" + msg[:40], 15, "capture: " + msg)
+
+
+_dxlog = logging.getLogger("dxcam")
+_dxlog.addHandler(_DxcamLogFilter())
+_dxlog.propagate = False
+_dxlog.setLevel(logging.WARNING)
+
+_dxcam_ever_ok = False
+_dxcam_retry_at = 0.0
+_cap_last = None             # last good capture: held while capture is blocked
+
+
 def _grab(monitor_index: int):
-    """Return (bgra_array, mon_left, mon_top). The array is read-only/shared."""
-    global _dxcam_dead, _dxcam, _dxcam_fails
+    """Return (bgra_array, mon_left, mon_top). The array is read-only/shared.
+    If DXGI capture breaks (exclusive fullscreen game, display mode switch) we
+    keep showing the last frame and retry quietly - we don't fall back to mss
+    for good, which would stay slow (and black for games) after the game ends."""
+    global _dxcam_dead, _dxcam, _dxcam_fails, _dxcam_ever_ok, _dxcam_retry_at, _cap_last
     with _cap_lock:
         if CAPTURE != "mss" and not _dxcam_dead:
-            try:
-                arr = _grab_dxcam(monitor_index)
-                _dxcam_fails = 0
-                return arr
-            except Exception as e:
-                # e.g. access lost after a resolution / fullscreen switch:
-                # rebuild the duplicator a few times before giving up on it.
-                _dxcam_fails += 1
+            if time.time() >= _dxcam_retry_at:
                 try:
-                    _dxcam.release()
-                except Exception:
-                    pass
-                _dxcam = None
-                if _dxcam_fails >= 3:
-                    print(f"dxcam capture failed ({e}); falling back to mss")
-                    _dxcam_dead = True
-                else:
-                    print(f"dxcam capture error ({e}); re-creating capture")
+                    r = _grab_dxcam(monitor_index)
+                    if _dxcam_fails:
+                        print("screen capture is back")
+                    _dxcam_fails = 0
+                    _dxcam_ever_ok = True
+                    _cap_last = r
+                    return r
+                except Exception as e:
+                    _dxcam_fails += 1
+                    try:
+                        _dxcam.release()
+                    except Exception:
+                        pass
+                    _dxcam = None
+                    _dxcam_retry_at = time.time() + min(2.0, 0.25 * _dxcam_fails)
+                    if not _dxcam_ever_ok and _dxcam_fails >= 3:
+                        print(f"DXGI capture doesn't work here ({e}); using mss (slower)")
+                        _dxcam_dead = True
+                    else:
+                        say_every("exclusive", 15, f"{EXCLUSIVE_HINT}  [{e}]")
+            if _cap_last is not None and not _dxcam_dead:
+                return _cap_last
         return _grab_mss(monitor_index)
 
 
@@ -769,7 +817,7 @@ def nvenc_step(vs: dict, fps: int, scale: float, cursor: bool, deadline: float =
             vs["enc"] = make_x264(w, h, fps, sw_rate)
             vs["sw"] = True
             vs["sw_retry"] = time.time() + NVENC_RETRY_S
-            print(f"x264 (CPU): {w}x{h}@{fps} {sw_rate // 1000}kbps")
+            say_every("x264", 60, f"x264 (CPU): {w}x{h}@{fps} {sw_rate // 1000}kbps")
         vs["cur"] = (w, h, fps, cap, cq)
         vs["need_info"] = True
     frame, view = bgra_frame(arr)
@@ -1346,7 +1394,7 @@ async def connect_once():
                     if pad:
                         await ws.send(bytes([6]) + pad_src[:pad])   # 0x06 = probe padding
                 except Exception as e:
-                    print("nvenc error:", e)
+                    say_every("nvenc-err", 10, f"video error (retrying): {e}")
                     await asyncio.sleep(0.3)
                     vs["cur"] = None            # rebuild encoder after an error
             print(f"NVENC H.264 stream: stopped ({frames} packets)")
@@ -1699,51 +1747,143 @@ def _tunnel_ready_connections():
         return None
 
 
-async def tunnel_supervisor():
-    """Keep a working Cloudflare quick tunnel up. A quick tunnel dies for good when
-    the network drops (Cloudflare deletes its hostname), so when cloudflared loses
-    all its connections for too long we throw it away and start a fresh one — the
-    publisher then pushes the new URL to the directory, and viewers using the room
-    code reconnect to it automatically."""
-    import re
-    import subprocess
-    loop = asyncio.get_event_loop()
-    first = True
-    while True:
-        print("starting Cloudflare tunnel ..." if first else "starting a NEW Cloudflare tunnel ...")
-        proc = subprocess.Popen(
-            [CLOUDFLARED, "tunnel", "--metrics", f"127.0.0.1:{TUNNEL_METRICS_PORT}",
-             "--url", f"http://localhost:{LOCAL_PORT}"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
+TUNNEL_LOG = os.path.join(os.environ.get("TEMP", "."), "rd-cloudflared.log")
 
-        async def read_url():
-            while True:
-                line = await loop.run_in_executor(None, proc.stdout.readline)
-                if not line:
-                    return None
-                # Real tunnel names are random words (a-b-c-d). When offline,
-                # cloudflared's ERROR lines mention https://api.trycloudflare.com
-                # - that is its sign-up API, not a tunnel, so ignore it.
-                for m in re.finditer(r"https://([a-z0-9-]+)\.trycloudflare\.com", line):
-                    if m.group(1) != "api" and "-" in m.group(1):
-                        return m.group(0).replace("https://", "wss://")
 
-        try:
-            url = await asyncio.wait_for(read_url(), timeout=90)
-        except asyncio.TimeoutError:
-            url = None
-        if not url:
-            print("cloudflared did not produce a URL (offline?); retrying in 10s")
-            proc.kill()
-            await asyncio.sleep(10)
-            continue
-
-        async def drain():                   # keep cloudflared's pipe from filling
-            while await loop.run_in_executor(None, proc.stdout.readline):
+def _metrics_json(path):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{TUNNEL_METRICS_PORT}{path}", timeout=3) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        body = getattr(e, "read", None)
+        if body:
+            try:
+                return json.loads(body())
+            except Exception:
                 pass
-        asyncio.create_task(drain())
+        return None
 
+
+def _running_tunnel_url():
+    """A cloudflared already running on our metrics port with a live quick
+    tunnel (e.g. left over from before a host restart) -> its wss:// URL."""
+    q = _metrics_json("/quicktunnel") or {}
+    host = (q.get("hostname") or "").strip()
+    if host and (_tunnel_ready_connections() or 0) > 0:
+        return "wss://" + host
+    return None
+
+
+def _metrics_port_pid():
+    """PID of whatever listens on the metrics port (to stop a stale tunnel)."""
+    import subprocess
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[1].endswith(f":{TUNNEL_METRICS_PORT}")
+                and parts[3].upper() == "LISTENING"):
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def _stop_tunnel(proc=None):
+    import subprocess
+    if proc is not None:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    pid = _metrics_port_pid()
+    if pid:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+
+
+def _start_cloudflared():
+    """Start cloudflared detached, logging to a file (not a pipe), so it keeps
+    running if the host restarts - the next host reuses the same tunnel and URL
+    instead of asking Cloudflare for a new one each time."""
+    import subprocess
+    log = open(TUNNEL_LOG, "w", encoding="utf-8", errors="replace")
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen(
+        [CLOUDFLARED, "tunnel", "--metrics", f"127.0.0.1:{TUNNEL_METRICS_PORT}",
+         "--url", f"http://localhost:{LOCAL_PORT}"],
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags)
+
+
+def _tunnel_log_text():
+    try:
+        with open(TUNNEL_LOG, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+async def tunnel_supervisor():
+    """Keep a working Cloudflare quick tunnel up, asking Cloudflare for new ones
+    as rarely as possible: Cloudflare rate-limits quick-tunnel creation
+    (429 / error 1015), and hammering it keeps you locked out.
+    - On start, reuse a tunnel that's already running (survives host restarts).
+    - Replace a tunnel only after it has been disconnected for 60 s.
+    - Failed attempts back off: 15 s, 30 s, 60 s ... up to 5 min, and when
+      Cloudflare says "too many requests": 2, 4, 8 ... up to 15 min."""
+    loop = asyncio.get_event_loop()
+    fails = 0
+    limited = 0
+    proc = None
+    while True:
+        url = await loop.run_in_executor(None, _running_tunnel_url)
+        if url:
+            print("reusing the Cloudflare tunnel that is already running")
+        else:
+            await loop.run_in_executor(None, _stop_tunnel, proc)   # clear a stale one
+            print("starting Cloudflare tunnel ...")
+            proc = _start_cloudflared()
+            rate_limited = False
+            for _ in range(60):                                       # up to 60 s
+                await asyncio.sleep(1)
+                q = await loop.run_in_executor(None, _metrics_json, "/quicktunnel") or {}
+                if q.get("hostname"):
+                    url = "wss://" + q["hostname"]
+                    break
+                text = _tunnel_log_text()
+                if "429 Too Many Requests" in text or "error code: 1015" in text:
+                    rate_limited = True
+                    break
+                if proc.poll() is not None:
+                    break
+            if not url:
+                await loop.run_in_executor(None, _stop_tunnel, proc)
+                proc = None
+                lan = f"ws://{lan_ip()}:{LOCAL_PORT}"
+                if rate_limited:
+                    limited += 1
+                    wait = min(900, 120 * 2 ** (limited - 1))
+                    print(f"Cloudflare is rate-limiting new tunnels (too many were created "
+                          f"recently). Waiting {wait // 60} min before asking again - "
+                          f"retrying sooner only makes it last longer.")
+                else:
+                    fails += 1
+                    wait = min(300, 15 * 2 ** (fails - 1))
+                    tail = " | ".join(l.strip()[-120:] for l in _tunnel_log_text().splitlines()
+                                      if " ERR " in l)[-300:]
+                    print(f"Cloudflare tunnel didn't start ({tail or 'no URL - offline?'}); "
+                          f"retrying in {wait} s")
+                print(f"  (on the same WiFi you can still connect directly: {lan})")
+                await asyncio.sleep(wait)
+                continue
+        fails = limited = 0
         lan = f"ws://{lan_ip()}:{LOCAL_PORT}"
         _tunnel.update(url=url, lan=lan)
         _tunnel_changed.set()
@@ -1755,30 +1895,27 @@ async def tunnel_supervisor():
         print(f"  same-WiFi:    {lan}  (LAN toggle)")
         print("=" * 56)
         print()
-        first = False
 
-        # Health watch: give it time to connect, then require live edge connections.
-        await asyncio.sleep(20)
+        # Health watch: cloudflared reconnects by itself after short drops; only
+        # replace the tunnel if it stays disconnected for 60 s or disappears.
         dead_for = 0
         while True:
             await asyncio.sleep(10)
-            if proc.poll() is not None:
-                print("cloudflared exited - replacing the tunnel")
+            alive = await loop.run_in_executor(None, _metrics_json, "/quicktunnel")
+            if alive is None and (proc is None or proc.poll() is not None):
+                print("cloudflared stopped - starting a new tunnel")
                 break
             n = await loop.run_in_executor(None, _tunnel_ready_connections)
             dead_for = dead_for + 10 if n == 0 else 0
-            if dead_for >= 40:
-                print("tunnel lost its connection to Cloudflare (network change?) - replacing it")
+            if dead_for >= 60:
+                print("tunnel lost its connection to Cloudflare for 60 s (network change?) - replacing it")
+                await loop.run_in_executor(None, _stop_tunnel, proc)
+                proc = None
                 break
             new_lan = f"ws://{lan_ip()}:{LOCAL_PORT}"
             if new_lan != _tunnel["lan"]:            # network changed but tunnel survived
                 _tunnel["lan"] = new_lan
                 _tunnel_changed.set()
-        try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
         _tunnel.update(url=None)
         await asyncio.sleep(2)
 
