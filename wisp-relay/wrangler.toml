@@ -1,0 +1,19 @@
+# Cloudflare Worker + Durable Object relay between the Wisp agent on your PC
+# and the launcher. Free plan; never sleeps; idle sockets hibernate (cost ~0).
+#   npx wrangler login      (once)
+#   npx wrangler deploy     (or run deploy.bat)
+name = "wisp-relay"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# The launcher page is bundled from ../viewer/wisp.html and served at /.
+rules = [{ type = "Text", globs = ["**/*.html"], fallthrough = false }]
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "Relay"
+
+# SQLite-backed Durable Objects are the ones included in the Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Relay"]

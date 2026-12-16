@@ -123,6 +123,13 @@
   .btn.danger { background:#3b1d23; color:#ff9a9a; font-weight:500; flex:none; }
   .btn.small { flex:none; padding:8px 12px; font-size:12.5px; font-weight:500; }
   .btnrow { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  /* Wisp launcher tab: the launcher page (wisp.html) embedded in a frame. */
+  .panel.wide { width:760px; }
+  #wispFrame { width:100%; height:640px; max-height:calc(100vh - 230px); border:0; display:block; background:transparent; }
+  .tab .wdot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#555; margin-left:5px; vertical-align:1px; }
+  .tab .wdot.running { background:#4ade80; box-shadow:0 0 6px #4ade80; }
+  .tab .wdot.starting, .tab .wdot.stopping { background:#ffd479; }
+  .tab .wdot.error { background:#ff6b6b; }
   kbd { background:#2a2a35; border-radius:4px; padding:1px 5px; font-size:11px; }
 </style>
 </head>
@@ -137,6 +144,7 @@
     <button class="ui" id="btnFull">⛶ Fullscreen</button>
     <button class="ui" id="btnLock">🖱 Capture mouse</button>
     <button class="ui" id="btnLog">📋 Log</button>
+    <button class="ui" id="btnWisp">🌐 Wisp</button>
     <button class="ui" id="btnQuick">⚡ Quick test</button>
     <button class="ui" id="btnSpeed">📶 Speed test</button>
     <button class="ui" id="btnLeave">⏏ Leave</button>
@@ -161,6 +169,7 @@
         <button class="tab" data-tab="controls">Controls</button>
         <button class="tab" data-tab="audio">Audio</button>
         <button class="tab" data-tab="screen">Screen layout</button>
+        <button class="tab" data-tab="wisp">Wisp<span class="wdot" id="wispDot"></span></button>
       </div>
 
       <div class="pbody">
@@ -292,6 +301,13 @@
             </div>
           </div>
         </div>
+
+        <!-- ===== Wisp launcher ===== -->
+        <div class="page" data-page="wisp">
+          <iframe id="wispFrame" title="Wisp launcher"></iframe>
+          <div class="desc" style="margin:6px 0 10px">Start / stop the Eaglercraft Wisp proxy on your PC.
+            <a href="wisp.html" target="_blank" style="color:var(--accent2)">Open the full launcher ↗</a></div>
+        </div>
       </div>
 
       <div class="pfoot">
@@ -372,7 +388,7 @@ const chip = (id, label) => `<label class="chip"><input type="checkbox" id="${id
 $("hudItems").innerHTML = HUD_ITEMS.map(([k, , long]) => chip("hud_" + k, long)).join("");
 // Toolbar buttons that can be shown/hidden.
 const TB_ITEMS = [["btnSettings", "Settings"], ["btnFull", "Fullscreen"], ["btnLock", "Capture mouse"],
-                  ["btnLog", "Log"], ["btnQuick", "Quick test"], ["btnSpeed", "Speed test"], ["btnLeave", "Leave"]];
+                  ["btnLog", "Log"], ["btnWisp", "Wisp"], ["btnQuick", "Quick test"], ["btnSpeed", "Speed test"], ["btnLeave", "Leave"]];
 const tbOn = (id) => (S.tbItems || {})[id] !== false;
 $("tbItems").innerHTML = TB_ITEMS.map(([id, label]) => chip("tb_" + id, label)).join("");
 
@@ -411,7 +427,32 @@ function refreshSegs() {
 document.querySelectorAll(".tab").forEach((t) => t.onclick = () => {
   document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === t));
   document.querySelectorAll(".page").forEach((pg) => pg.classList.toggle("active", pg.dataset.page === t.dataset.tab));
+  onTabShown(t.dataset.tab);
 });
+
+// ---- Wisp launcher tab ----------------------------------------------------
+// The launcher (wisp.html) is loaded into a frame the first time the tab is
+// opened, and then kept alive so its connection + logs survive tab switches.
+// It works by itself too: open wisp.html (or /wisp on the server) directly.
+function onTabShown(tab) {
+  document.querySelector(".panel").classList.toggle("wide", tab === "wisp");
+  document.querySelector(".pfoot").style.display = tab === "wisp" ? "none" : "";
+  const f = $("wispFrame");
+  if (tab === "wisp" && !f.src) f.src = "wisp.html?embed=1";
+}
+function openWisp() {
+  if (!settingsOpen) openSettings();
+  document.querySelector('.tab[data-tab="wisp"]').click();
+}
+window.addEventListener("message", (e) => {
+  const w = e.data && e.data.wispLauncher;
+  if (!w || e.source !== $("wispFrame").contentWindow) return;
+  $("wispDot").className = "wdot " + (w.state || "");
+  $("wispDot").title = (w.link || "") + (w.state ? " — proxy " + w.state : "");
+});
+// Load it quietly in the background if it auto-connects, so the tab dot shows
+// the proxy's state without opening the tab first.
+try { if (JSON.parse(localStorage.getItem("wisp-launcher") || "{}").auto) setTimeout(() => { const f = $("wispFrame"); if (!f.src) f.src = "wisp.html?embed=1"; }, 1500); } catch {}
 
 // ---- Screen layout: where the stats / toolbar / log sit, and how they look --
 // Each piece is pinned to its nearest corner with a pixel offset, so it stays
@@ -689,6 +730,7 @@ async function testWebRTC() {
 $("btnFull").onclick = toggleFullscreen;
 $("btnLock").onclick = () => { if (!locked()) displayEl().requestPointerLock(); };
 $("btnLog").onclick = () => debugEl.classList.toggle("show");
+$("btnWisp").onclick = openWisp;
 $("btnLeave").onclick = leave;
 $("btnSpeed").onclick = runSpeedTest;
 $("btnQuick").onclick = runQuickTest;
