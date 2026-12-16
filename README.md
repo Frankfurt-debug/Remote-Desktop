@@ -93,15 +93,21 @@ proxy on this PC from anywhere, so an Eaglercraft client can sign in with a
 Microsoft account and join Java servers through your home connection.
 
 ```
- Launcher (viewer "Wisp" tab or /wisp)  ──►  Render signaling server  ◄── agent.py (always on, idle)
-                                                                              │ on Start
-                                                       node wisp-server.mjs ◄─┤
-                     Eaglercraft ──wss://xxxx.trycloudflare.com/──► cloudflared ◄─┘
+ Launcher (relay URL, viewer "Wisp" tab)  ──►  Cloudflare relay (Worker +  ◄── agent.py (always on, idle)
+                                               hibernating Durable Object)        │ on Start
+                                                         node wisp-server.mjs ◄──┤
+                     Eaglercraft ──wss://xxxx.trycloudflare.com/──► cloudflared ◄──┘
 ```
 
 * **Idle cost:** `agent.py` runs windowless at below-normal priority and only
-  holds one WebSocket to the signaling server (~25–30 MB RAM, ~0% CPU). Nothing
-  else runs until you press **Start**.
+  holds one WebSocket to the relay (~25–30 MB RAM, ~0% CPU), sending a 4-byte
+  "ping" every 45 s. Nothing else runs until you press **Start**.
+* **Relay (`wisp-relay/`):** a Cloudflare Worker on the free plan. It never
+  sleeps, so the launcher answers instantly (no 50 s Render wake-up). While
+  nothing happens its Durable Object hibernates: the sockets stay open for free,
+  and the pings are answered at Cloudflare's edge without waking it. That frees
+  the Render server to sleep. (The agent still works with the Render server as
+  the relay, but then Render never sleeps.)
 * **Start** spawns the Wisp server (Node) and a Cloudflare quick tunnel, then
   shows the `wss://…trycloudflare.com/` address in the launcher. **Stop** (or
   auto-stop after N idle minutes, default 30) kills both.
@@ -115,8 +121,14 @@ Microsoft account and join Java servers through your home connection.
 1. Needs Node.js, Python and cloudflared (all already used by the remote desktop).
 2. Double-click `wisp-agent\install-autostart.bat`. It runs `npm install`, adds
    a hidden Startup shortcut, starts the agent and prints your **code** and **key**.
-3. Open the launcher, enter the code + key once (remembered), **Connect**, **Start**.
-4. Paste the address into your Eaglercraft client's Wisp server setting.
+3. Make a free Cloudflare account, then double-click `wisp-relay\deploy.bat`.
+   It logs in to Cloudflare (browser, first time only), deploys the relay,
+   points the agent at it and restarts the agent.
+4. Open the relay's address (`https://wisp-relay.<you>.workers.dev`): that page
+   is the launcher. Enter the code + key once (remembered), **Connect**, **Start**.
+   For the viewer's Wisp tab, put the relay address in `RELAY_URL` at the top of
+   `viewer/wisp.html`.
+5. Paste the Wisp address into your Eaglercraft client's Wisp server setting.
 
 Other scripts: `stop-agent.bat`, `restart-agent.bat` (after editing
 `config.json`), `run-agent-console.bat` (with a window, for testing),
@@ -128,7 +140,7 @@ Other scripts: `stop-agent.bat`, `restart-agent.bat` (after editing
 |---|---|---|
 | `code` | `frankfurt-pc` | what the launcher looks the PC up by |
 | `key` | random | shared secret; the launcher proves it with an HMAC, it's never sent |
-| `signaling_url` | Render server | must be the always-on one, not the self-hosted one |
+| `signaling_url` | Render server | the relay; `deploy.bat` sets it to your Cloudflare Worker |
 | `allowed_ports` | `25565-25575,443` | destination ports (443 is for the Microsoft login); `*` = any |
 | `secret_path` | empty | e.g. `x7k2` → address becomes `wss://…/x7k2/`; others are refused |
 | `idle_stop_minutes` | `30` | 0 = never |
@@ -142,5 +154,6 @@ Other scripts: `stop-agent.bat`, `restart-agent.bat` (after editing
   loopback IPs blocked), only to the allowed ports.
 * While it runs, anyone who has the tunnel address can use it — the address is
   random and new each start; set `secret_path` for an extra layer.
-* The signaling server must be redeployed with this version (`server.js` gained
-  the agent relay and the `/wisp` page).
+* The relay only forwards messages and checks nothing; the agent checks the key.
+  Anyone could open sockets on your relay and use some of the free quota, but
+  they can't control the PC.

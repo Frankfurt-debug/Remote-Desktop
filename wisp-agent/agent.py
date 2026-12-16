@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import websockets
@@ -51,6 +52,9 @@ DEFAULT_CONFIG = {
     "code": "frankfurt-pc",
     # Shared secret: type it into the launcher once. Generated on first run.
     "key": "",
+    # Where the agent waits for the launcher. Best: your Cloudflare relay
+    # (wisp-relay/deploy.bat sets this), e.g. "wss://wisp-relay.you.workers.dev".
+    # The Render server works too, but then it never gets to sleep.
     "signaling_url": "wss://remote-desktop-signaling.onrender.com",
     "wisp_port": 6001,
     # Destination ports the proxy allows. "*" = any (not recommended).
@@ -257,7 +261,26 @@ class Proxy:
         self.local_url = f"ws://localhost:{CFG['wisp_port']}/" + \
             (CFG["secret_path"].strip("/") + "/" if CFG["secret_path"] else "")
 
+    def _kill_stale_tunnel(self):
+        """A cloudflared left behind by a crashed/killed agent still holds our
+        metrics port. Find it via netstat (Windows) and end it."""
+        if not WIN:
+            return
+        try:
+            out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+                                 timeout=10, creationflags=NO_WINDOW).stdout
+        except Exception:
+            return
+        for line in out.splitlines():
+            parts = line.split()
+            if (len(parts) >= 5 and parts[1].endswith(f":{CFG['tunnel_metrics_port']}")
+                    and parts[3].upper() == "LISTENING"):
+                log(f"ending a leftover cloudflared (pid {parts[4]})", level="warn")
+                subprocess.run(["taskkill", "/F", "/PID", parts[4]], capture_output=True,
+                               creationflags=NO_WINDOW)
+
     async def _start_tunnel(self):
+        await self.loop.run_in_executor(None, self._kill_stale_tunnel)
         exe = CFG["cloudflared"]
         if not os.path.exists(exe):
             exe = shutil.which("cloudflared") or exe
@@ -355,6 +378,7 @@ class Agent:
         self.challenges = {}       # watcher id -> nonce
         self.authed = set()        # watcher ids that proved the key
         self.fails = collections.deque(maxlen=20)
+        self.last_rx = time.time()
         _log_listeners.append(self._on_log)
 
     # -- sending --
@@ -457,20 +481,46 @@ class Agent:
         except Exception as e:
             log(f"couldn't save config: {e}", level="warn")
 
+    async def _keepalive(self, ws):
+        """A 4-byte "ping" text frame every 45 s. The Cloudflare relay answers it
+        at the edge without waking its Durable Object (so idle costs nothing);
+        the Render server answers it too. No answer for 2 min = dead socket."""
+        while True:
+            await asyncio.sleep(45)
+            if time.time() - self.last_rx > 120:
+                log("relay stopped answering - reconnecting", level="warn")
+                await ws.close()
+                return
+            try:
+                await ws.send("ping")
+            except Exception:
+                return
+
+    def _relay_url(self):
+        url = CFG["signaling_url"].rstrip("/")
+        sep = "&" if "?" in url else "?"
+        # The Cloudflare relay routes by ?code= (one Durable Object per PC code).
+        return f"{url}{sep}code={urllib.parse.quote(CFG['code'].lower())}"
+
     async def run(self):
         delay = 5
         while True:
+            ka = None
             try:
-                # ping_interval keeps the socket (and a free Render instance) alive
-                # with a few bytes every 30 s - that's all the agent does while idle.
-                async with websockets.connect(CFG["signaling_url"], open_timeout=90,
-                                              ping_interval=30, ping_timeout=30,
-                                              max_size=2 ** 20) as ws:
+                # No protocol-level pings: Cloudflare would wake the Durable Object
+                # for them. _keepalive sends edge-answered "ping" text instead.
+                async with websockets.connect(self._relay_url(), open_timeout=90,
+                                              ping_interval=None, max_size=2 ** 20) as ws:
                     self.ws = ws
+                    self.last_rx = time.time()
                     await ws.send(json.dumps({"type": "agent-register", "code": CFG["code"]}))
                     log(f"online as '{CFG['code']}' via {CFG['signaling_url']}")
                     delay = 5
+                    ka = asyncio.ensure_future(self._keepalive(ws))
                     async for raw in ws:
+                        self.last_rx = time.time()
+                        if raw == "pong":
+                            continue
                         try:
                             m = json.loads(raw)
                         except Exception:
@@ -483,6 +533,8 @@ class Agent:
                 log(f"signaling connection lost ({type(e).__name__}: {e}); retrying in {delay}s",
                     level="warn")
             finally:
+                if ka:
+                    ka.cancel()
                 self.ws = None
                 self.authed.clear()
                 self.challenges.clear()
@@ -506,6 +558,21 @@ async def main():
 
 
 if __name__ == "__main__":
+    if "--set-relay" in sys.argv:     # used by wisp-relay/deploy.bat
+        arg = sys.argv[sys.argv.index("--set-relay") + 1] if len(sys.argv) > sys.argv.index("--set-relay") + 1 else ""
+        if os.path.isfile(arg):           # a wrangler deploy log: find the workers.dev URL in it
+            with open(arg, encoding="utf-8", errors="replace") as f:
+                m = re.search(r"https://[\w.-]+\.workers\.dev", f.read())
+            arg = m.group(0) if m else ""
+        arg = arg.strip().rstrip("/")
+        if not re.match(r"^(https|wss)://[\w.-]+(:\d+)?$", arg):
+            print("  Couldn't find the relay URL.")
+            sys.exit(1)
+        CFG["signaling_url"] = "wss://" + arg.split("://", 1)[1]
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(CFG, f, indent=2)
+        print(f"  Agent now uses the relay: {CFG['signaling_url']}")
+        sys.exit(0)
     if "--init" in sys.argv:          # just create config.json and show code + key
         print(f"  Launcher CODE: {CFG['code']}\n  Launcher KEY:  {CFG['key']}")
         sys.exit(0)

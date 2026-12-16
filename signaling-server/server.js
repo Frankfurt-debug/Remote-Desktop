@@ -88,6 +88,9 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    // Plain-text keepalive from the Wisp agent / launcher.
+    if (data.length === 4 && data.toString() === "ping") { ws.send("pong"); return; }
+
     let msg;
     try {
       msg = JSON.parse(data);

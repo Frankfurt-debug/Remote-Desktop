@@ -149,6 +149,10 @@
 
 <script>
 const BAKED_URL = "wss://remote-desktop-signaling.onrender.com";
+// Your Cloudflare relay (wisp-relay). When the relay serves this page it fills
+// this in itself; paste your wss://wisp-relay.<you>.workers.dev here so the
+// viewer's Wisp tab uses it too.
+const RELAY_URL = "";
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 if (qs.get("embed")) document.body.classList.add("embed");
@@ -165,7 +169,8 @@ $("key").value = saved.key || "";
 // Served by the signaling server itself (e.g. Render's /wisp) -> use that server.
 // A self-hosted viewer behind a trycloudflare tunnel only lives while the host
 // runs, so the agent isn't there: use the always-on Render server instead.
-const defServer = sameOrigin && !/trycloudflare\.com$/i.test(location.hostname) ? sameOrigin : BAKED_URL;
+const defServer = RELAY_URL ||
+  (sameOrigin && !/trycloudflare\.com$/i.test(location.hostname) ? sameOrigin : BAKED_URL);
 $("server").value = qs.get("server") || saved.server || defServer;
 function save() {
   localStorage.setItem("wisp-launcher", JSON.stringify({
@@ -244,9 +249,12 @@ function link() {
 function open_() {
   clearTimeout(retry); retry = null;
   try { ws && ws.close(); } catch {}
-  const url = $("server").value.trim() || BAKED_URL;
+  const base = ($("server").value.trim() || BAKED_URL).replace(/\/+$/, "");
+  const code = $("code").value.trim().toLowerCase();
+  // ?code= picks the PC's Durable Object on the Cloudflare relay (Render ignores it).
+  const url = base + (base.includes("?") ? "&" : "?") + "code=" + encodeURIComponent(code);
   pill("Reaching server…", "warn");
-  local("connecting to " + url + " (a sleeping free server can take ~50 s to wake)");
+  local("connecting to " + base + (/onrender\.com/.test(base) ? " (a sleeping free server can take ~50 s to wake)" : ""));
   const sock = ws = new WebSocket(url);
   sock.onopen = () => {
     if (sock !== ws) return;
@@ -254,9 +262,15 @@ function open_() {
     pill("Looking for PC…", "warn");
     send({ type: "agent-watch", code: $("code").value.trim().toLowerCase() });
     clearInterval(pingTimer);
-    pingTimer = setInterval(() => send({ type: "ping" }), 25000);   // keeps idle-timeout middleboxes happy
+    // Keeps idle-timeout middleboxes happy; answered at Cloudflare's edge
+    // without waking the relay's Durable Object.
+    pingTimer = setInterval(() => { if (ws && ws.readyState === 1) ws.send("ping"); }, 30000);
   };
-  sock.onmessage = (e) => { if (sock === ws) onMsg(JSON.parse(e.data)); };
+  sock.onmessage = (e) => {
+    if (sock !== ws || e.data === "pong") return;
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    onMsg(m);
+  };
   sock.onclose = () => {
     if (sock !== ws) return;
     authed = false; setCtl(false); clearInterval(pingTimer);
